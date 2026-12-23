@@ -1,0 +1,158 @@
+{
+  "presets": {
+    "ai-radar": [
+      "x:ai-ml",
+      "hn",
+      "bsky:mlsky",
+      "mastodon:sigmoid.social",
+      "hf",
+      "lobsters",
+      "github",
+      "substack",
+      "youtube",
+      "reddit"
+    ],
+    "dev-infra": [
+      "x:tech-development",
+      "hn",
+      "lobsters",
+      "github",
+      "devto",
+      "bsky:python",
+      "mastodon:hachyderm.io"
+    ],
+    "deep-reads": [
+      "x:articles",
+      "substack",
+      "lesswrong",
+      "techmeme",
+      "custom_rss"
+    ],
+    "video-brief": [
+      "youtube"
+    ],
+    "cn-pulse": [
+      "v2ex",
+      "sspai",
+      "newsnow"
+    ],
+    "x-focus": [
+      "x"
+    ],
+    "all": [
+      "x",
+      "bsky",
+      "mastodon",
+      "hn",
+      "lobsters",
+      "github",
+      "devto",
+      "hf",
+      "substack",
+      "techmeme",
+      "producthunt",
+      "lesswrong",
+      "youtube",
+      "v2ex",
+      "sspai",
+      "newsnow",
+      "custom_rss",
+      "reddit"
+    ]
+  },
+  "youtube_channels": {
+    "karpathy": {
+      "channel_id": "UCXUPKJO5MZQN11PqgIvyuvQ",
+      "name": "Andrej Karpathy"
+    },
+    "dwarkesh": {
+      "channel_id": "UCXl4i9dYBrFOabk0xGmbkRA",
+      "name": "Dwarkesh Patel"
+    },
+    "fireship": {
+      "channel_id": "UCsBjURrPoezykLs9EqgamOA",
+      "name": "Fireship"
+    },
+    "twominutepapers": {
+      "channel_id": "UCbfYPyITQ-7l4upoX8nvctg",
+      "name": "Two Minute Papers"
+    },
+    "aiexplained": {
+      "channel_id": "UCNJ1Ymd5yFuUPtn21xtRbbw",
+      "name": "AI Explained"
+    }
+  },
+  "substack_feeds": {
+    "oneusefulthing": {
+      "url": "https://www.oneusefulthing.org/feed",
+      "name": "One Useful Thing (Ethan Mollick)"
+    },
+    "ahead-of-ai": {
+      "url": "https://magazine.sebastianraschka.com/feed",
+      "name": "Ahead of AI (Sebastian Raschka)"
+    },
+    "interconnects": {
+      "url": "https://www.interconnects.ai/feed",
+      "name": "Interconnects (Nathan Lambert)"
+    }
+  },
+  "custom_rss": {
+    "simonwillison": {
+      "url": "https://simonwillison.net/atom/everything/",
+      "name": "Simon Willison's Weblog"
+    }
+  },
+  "mastodon_instances": [
+    "sigmoid.social",
+    "hachyderm.io"
+  ],
+  "bsky_feeds": [
+    {
+      "alias": "mlsky",
+      "uri": "at://did:plc:rwkarouaeku2g6qkvqkirwa5/app.bsky.feed.generator/MLSky"
+    },
+    {
+      "alias": "ai",
+      "uri": "at://did:plc:ugbenc43qu4v3hemephm2cry/app.bsky.feed.generator/aaamqhwmov3y4"
+    },
+    {
+      "alias": "python",
+      "uri": "at://did:plc:te235k5t6h4hp3awy5tuajxx/app.bsky.feed.generator/aaajf4zkrdcte"
+    },
+    {
+      "alias": "science",
+      "uri": "at://did:plc:jfhpnnst6flqway4eaeqzj2a/app.bsky.feed.generator/for-science"
+    },
+    {
+      "alias": "whats-hot",
+      "uri": "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot"
+    }
+  ],
+  "newsnow_boards": [
+    "wallstreetcn-hot",
+    "cls-hot",
+    "zhihu",
+    "v2ex",
+    "sspai",
+    "bilibili-hot-search",
+    "weibo"
+  ],
+  "reddit_subreddits": [
+    "LocalLLaMA",
+    "ClaudeAI",
+    "MachineLearning"
+  ],
+  "x_authors": [
+    "eladgil",
+    "karpathy",
+    "sama",
+    "claudeai"
+  ],
+  "filters": {
+    "mute_keywords": [],
+    "mute_domains": [],
+    "min_views_x": 50,
+    "min_points_hn": 80,
+    "min_likes_bsky": 30
+  }
+}

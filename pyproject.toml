@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "intel-radar-mcp"
+version = "2.0.0"
+description = "Unified cross-platform intelligence radar MCP server and CLI aggregating 18 social, tech, research, editorial, video, and Chinese-pulse sources."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "LouYJie" }]
+keywords = [
+    "mcp",
+    "mcp-server",
+    "rss",
+    "hacker-news",
+    "bluesky",
+    "mastodon",
+    "youtube",
+    "aggregator",
+]
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.0",
+    "httpx>=0.27",
+    "lxml>=5.0",
+    "youtube-transcript-api>=1.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/yJie05up/intel-radar-mcp"
+Repository = "https://github.com/yJie05up/intel-radar-mcp"
+Issues = "https://github.com/yJie05up/intel-radar-mcp/issues"
+
+[project.scripts]
+intel-radar-mcp = "intel_radar_mcp.server:main"
+intel-radar-cli = "intel_radar_mcp.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
