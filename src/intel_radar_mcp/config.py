@@ -27,7 +27,40 @@ DEFAULT_SUBSCRIPTIONS: dict[str, Any] = {
             "github",
             "substack",
             "youtube",
+        ],
+        "ai-pro": [
+            "x:ai-ml",
+            "hn",
+            "bsky:mlsky",
+            "mastodon:sigmoid.social",
+            "hf",
+            "lobsters",
+            "github",
+            "substack",
+            "youtube",
             "reddit",
+            "linkedin",
+        ],
+        "social-pulse": [
+            "x:ai-ml",
+            "bsky:mlsky",
+            "mastodon:sigmoid.social",
+            "reddit",
+            "linkedin",
+            "threads",
+        ],
+        "cn-social": [
+            "v2ex",
+            "sspai",
+            "newsnow",
+            "rednote",
+            "douyin",
+        ],
+        "reddit-focus": [
+            "reddit",
+        ],
+        "rednote-focus": [
+            "rednote",
         ],
         "dev-infra": [
             "x:tech-development",
@@ -75,6 +108,19 @@ DEFAULT_SUBSCRIPTIONS: dict[str, Any] = {
             "newsnow",
             "custom_rss",
             "reddit",
+            "rednote",
+            "linkedin",
+            "threads",
+            "telegram",
+            "douyin",
+            "tiktok",
+            "instagram",
+            "facebook",
+            "pinterest",
+            "twitch",
+            "kwai",
+            "snapchat",
+            "truth_social",
         ],
     },
     "youtube_channels": {
@@ -165,12 +211,27 @@ DEFAULT_SUBSCRIPTIONS: dict[str, Any] = {
         "sama",
         "claudeai",
     ],
+    "linkedin_profiles": [],
+    "threads_users": [],
+    "telegram_channels": [
+        "https://t.me/durov",
+    ],
+    "douyin_users": [],
+    "facebook_pages": [
+        "https://www.facebook.com/Meta",
+    ],
     "filters": {
         "mute_keywords": [],
         "mute_domains": [],
         "min_views_x": 50,
         "min_points_hn": 80,
         "min_likes_bsky": 30,
+    },
+    "socq": {
+        "max_results_per_call": 20,
+        "feed_ttl_sec": 7200,
+        "search_ttl_sec": 3600,
+        "detail_ttl_sec": 86400,
     },
 }
 
@@ -179,6 +240,7 @@ def _strip_url_credentials(raw_url: str) -> str:
     """Return URL without embedded userinfo (username/password)."""
     try:
         parts = urlsplit(raw_url.strip())
+        port = parts.port
     except ValueError:
         return _DEFAULT_NEWSNOW_URL
     if not parts.scheme or not parts.hostname:
@@ -186,7 +248,7 @@ def _strip_url_credentials(raw_url: str) -> str:
     host = parts.hostname
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    netloc = f"{host}:{parts.port}" if parts.port is not None else host
+    netloc = f"{host}:{port}" if port is not None else host
     return urlunsplit((parts.scheme.lower(), netloc, parts.path.rstrip("/"), "", ""))
 
 
@@ -211,7 +273,7 @@ class ConfigManager:
     def _merge_defaults(self, loaded: dict[str, Any]) -> dict[str, Any]:
         merged = copy.deepcopy(DEFAULT_SUBSCRIPTIONS)
         for key, value in loaded.items():
-            if key in ("presets", "filters") and isinstance(value, dict):
+            if key in ("presets", "filters", "socq") and isinstance(value, dict):
                 base_section = merged.get(key, {})
                 if isinstance(base_section, dict):
                     combined = copy.deepcopy(base_section)
@@ -291,6 +353,7 @@ class ConfigManager:
             "reddit_client_id_set": reddit_id_set,
             "reddit_client_secret_set": reddit_secret_set,
             "reddit_oauth_configured": reddit_id_set and reddit_secret_set,
+            "socq_api_key_set": bool(os.environ.get("SOCQ_API_KEY", "").strip()),
             "newsnow_base_url": newsnow_url,
             "cache_dir": cache_dir,
             "config_path": str(self.config_path),

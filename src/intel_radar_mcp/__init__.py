@@ -13,8 +13,9 @@ from .models import (
     SignalItem,
     SourceStatus,
 )
+from .socq_client import SocQClient
 
-__version__ = "2.0.0"
+__version__ = "2.2.0"
 
 __all__ = [
     "__version__",
@@ -27,5 +28,6 @@ __all__ = [
     "RadarMeta",
     "SignalDetail",
     "SignalItem",
+    "SocQClient",
     "SourceStatus",
 ]

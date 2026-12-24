@@ -39,6 +39,10 @@ class BaseProvider(ABC):
     def is_enabled(self, config: ConfigManager) -> tuple[bool, str | None]:
         return (True, None)
 
+    def is_paid(self, config: ConfigManager) -> bool:
+        del config
+        return False
+
     def describe(self, config: ConfigManager) -> dict[str, Any]:
         enabled, reason = self.is_enabled(config)
         return {
@@ -47,6 +51,7 @@ class BaseProvider(ABC):
             "category": self.category,
             "enabled": enabled,
             "disabled_reason": reason if not enabled else None,
+            "paid": self.is_paid(config),
             "supports_search": self.supports_search,
             "supports_author": self.supports_author,
             "supports_read": self.supports_read,

@@ -27,7 +27,7 @@ from intel_radar_mcp.http_base import DiskCache
 from intel_radar_mcp.models import RadarError, RadarMeta, SignalDetail, SignalItem, SourceStatus
 from intel_radar_mcp.providers.base import BaseProvider, ProviderFetchResult, ProviderRegistry
 
-EXPECTED_18_PROVIDERS = {
+EXPECTED_31_PROVIDERS = {
     "x",
     "bsky",
     "mastodon",
@@ -46,6 +46,19 @@ EXPECTED_18_PROVIDERS = {
     "sspai",
     "newsnow",
     "reddit",
+    "rednote",
+    "linkedin",
+    "threads",
+    "telegram",
+    "douyin",
+    "tiktok",
+    "instagram",
+    "facebook",
+    "pinterest",
+    "twitch",
+    "kwai",
+    "snapchat",
+    "truth_social",
 }
 
 EXPECTED_6_TOOLS = {
@@ -179,7 +192,7 @@ class _StubProvider(BaseProvider):
 
 
 class EngineTest(unittest.IsolatedAsyncioTestCase):
-    async def test_default_registry_has_exact_18_providers(self) -> None:
+    async def test_default_registry_has_exact_31_providers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "subscriptions.json"
             cfg_path.write_text("{}", encoding="utf-8")
@@ -187,18 +200,32 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
             fetcher = _StubFetcher()
             registry = build_default_registry(cfg, fetcher)  # type: ignore[arg-type]
             names = {p.name for p in registry.all()}
-            self.assertEqual(names, EXPECTED_18_PROVIDERS)
-            self.assertEqual(len(registry.all()), 18)
+            self.assertEqual(names, EXPECTED_31_PROVIDERS)
+            self.assertEqual(len(registry.all()), 31)
 
             engine = IntelRadarEngine(config=cfg, fetcher=fetcher, registry=registry)  # type: ignore[arg-type]
-            with patch.dict(os.environ, {"REDDIT_CLIENT_ID": "", "REDDIT_CLIENT_SECRET": ""}, clear=False):
+            with patch.dict(
+                os.environ,
+                {"REDDIT_CLIENT_ID": "", "REDDIT_CLIENT_SECRET": "", "SOCQ_API_KEY": ""},
+                clear=False,
+            ):
                 all_data, meta = await engine.list_sources(include_disabled=True)
-                self.assertEqual(len(all_data["sources"]), 18)
-                self.assertEqual(meta.raw_count, 18)
+                self.assertEqual(len(all_data["sources"]), 31)
+                self.assertEqual(meta.raw_count, 31)
                 enabled_data, _ = await engine.list_sources(include_disabled=False)
                 enabled_names = {s["name"] for s in enabled_data["sources"]}
                 self.assertNotIn("reddit", enabled_names)
+                self.assertNotIn("rednote", enabled_names)
+                self.assertNotIn("linkedin", enabled_names)
                 self.assertEqual(len(enabled_names), 17)
+
+            with patch.dict(
+                os.environ,
+                {"REDDIT_CLIENT_ID": "", "REDDIT_CLIENT_SECRET": "", "SOCQ_API_KEY": "sk-dummy-test"},
+                clear=False,
+            ):
+                socq_enabled, _ = await engine.list_sources(include_disabled=False)
+                self.assertEqual(len(socq_enabled["sources"]), 31)
 
     async def test_get_radar_partial_failure_tolerance_and_consensus(self) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -407,12 +434,12 @@ class StaticConfigAndSkillParityTest(unittest.TestCase):
         subs_path = REPO_ROOT / "subscriptions.json"
         data = json.loads(subs_path.read_text(encoding="utf-8"))
         self.assertEqual(data, DEFAULT_SUBSCRIPTIONS)
-        self.assertEqual(len(data["presets"]), 7)
+        self.assertEqual(len(data["presets"]), 12)
 
     def test_mcp_config_and_skills_static_check(self) -> None:
         license_path = REPO_ROOT / "LICENSE"
         self.assertTrue(license_path.is_file())
-        self.assertIn("MITNC-1.0", license_path.read_text(encoding="utf-8"))
+        self.assertIn("MIT License", license_path.read_text(encoding="utf-8"))
 
         for readme_name in ("README.md", "README.zh-CN.md", "README.ja.md"):
             self.assertTrue((REPO_ROOT / readme_name).is_file(), f"Missing {readme_name}")
@@ -422,7 +449,7 @@ class StaticConfigAndSkillParityTest(unittest.TestCase):
         skill_text = bundled_skill.read_text(encoding="utf-8")
         for tool in EXPECTED_6_TOOLS:
             self.assertIn(tool, skill_text)
-        for prov in EXPECTED_18_PROVIDERS:
+        for prov in EXPECTED_31_PROVIDERS:
             self.assertIn(f"`{prov}`", skill_text)
 
         mcp_cfg_path = Path.home() / ".gemini" / "config" / "mcp_config.json"

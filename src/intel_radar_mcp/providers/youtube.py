@@ -11,7 +11,7 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 import httpx
 from lxml import html as lxml_html
@@ -25,6 +25,7 @@ from ..http_base import (
     truncate_markdown,
 )
 from ..models import RadarError, SignalDetail, SignalItem, SourceStatus
+from ..socq_client import SocQClient
 from .base import BaseProvider, ProviderFetchResult
 
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -120,8 +121,10 @@ def _build_secret_list(*values: str) -> list[str]:
             parsed = urlsplit(val)
             if parsed.password:
                 secrets.append(parsed.password)
+                secrets.append(unquote(parsed.password))
             if parsed.username:
                 secrets.append(parsed.username)
+                secrets.append(unquote(parsed.username))
         except Exception:
             pass
     return sorted({s for s in secrets if len(s) >= 4}, key=len, reverse=True)
@@ -388,6 +391,67 @@ def _format_transcript(snippets: list[Any]) -> str:
     return "\n".join(lines)
 
 
+def _map_socq_yt_item(
+    row: dict[str, Any],
+    *,
+    rank_idx: int,
+    total: int,
+    tag: str,
+) -> SignalItem | None:
+    if not isinstance(row, dict):
+        return None
+    url = str(row.get("url") or "").strip()
+    vid = str(row.get("id") or row.get("video_id") or "").strip()
+    if not vid and url:
+        try:
+            vid = extract_video_id(url)
+        except RadarError:
+            vid = ""
+    if not vid:
+        return None
+    watch_url = f"{_YT_WATCH_BASE}{vid}"
+    title = str(row.get("title") or "").strip() or watch_url
+    desc = str(row.get("description") or row.get("text") or "").strip()
+    if len(desc) > 450:
+        desc = desc[:449].rstrip() + "…"
+    author_raw = row.get("author")
+    if isinstance(author_raw, dict):
+        author = str(author_raw.get("name") or author_raw.get("username") or "").strip()
+    else:
+        author = str(author_raw or row.get("channel_name") or "").strip()
+    metrics_raw = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+    metrics: dict[str, Any] = {}
+    for src_k, dst_k in (("views_count", "views"), ("likes_count", "likes"), ("comments_count", "comments")):
+        val = metrics_raw.get(src_k)
+        if val is not None:
+            try:
+                metrics[dst_k] = int(float(str(val).replace(",", "")))
+            except (TypeError, ValueError):
+                pass
+    if "views" in metrics:
+        score = normalize_signal_score(float(metrics["views"]), 1_000_000.0)
+    else:
+        span = max(1, total - 1)
+        score = round(65.0 - (30.0 * rank_idx / span), 1)
+    return SignalItem(
+        id=f"yt:{vid}",
+        source="youtube",
+        title=title,
+        url=watch_url,
+        canonical_url=canonicalize_url(watch_url),
+        author=author,
+        summary=desc,
+        published_at=str(row.get("published_at") or "").strip() or None,
+        content_type="video",
+        tags=["youtube", tag],
+        metrics=metrics,
+        signal_score=score,
+        consensus_count=1,
+        matched_sources=["youtube"],
+        extra={"video_id": vid, "backend": "socq"},
+    )
+
+
 def _sort_and_slice(
     items: list[SignalItem],
     *,
@@ -428,9 +492,15 @@ class YouTubeProvider(BaseProvider):
     _WATCH_TTL = 21600
     _TRANSCRIPT_TTL = 86400
 
-    def __init__(self, config: ConfigManager, fetcher: HttpFetcher) -> None:
+    def __init__(
+        self,
+        config: ConfigManager,
+        fetcher: HttpFetcher,
+        socq: SocQClient | None = None,
+    ) -> None:
         self.config = config
         self.fetcher = fetcher
+        self.socq = socq if socq is not None else SocQClient(config, getattr(fetcher, "cache", None))
 
     def _get_channels(self) -> dict[str, dict[str, str]]:
         return _normalize_channels(self.config.get().get("youtube_channels", {}))
@@ -515,7 +585,7 @@ class YouTubeProvider(BaseProvider):
                 code = "rate_limited"
             elif resp.status_code == 403:
                 code = "blocked"
-            detail = _redact(resp.text[:300], secrets)
+            detail = _redact(resp.text, secrets)[:300]
             raise RadarError(
                 code,
                 f"YouTube Data API returned HTTP {resp.status_code}: {detail}",
@@ -568,8 +638,56 @@ class YouTubeProvider(BaseProvider):
                 ),
             )
 
-        channels = self._get_channels()
         cat = (category or "").strip()
+        if cat.lower() == "trending":
+            if not self.socq.is_configured():
+                raise RadarError(
+                    "disabled",
+                    "Set SOCQ_API_KEY env var to fetch YouTube trending videos via SocQ.",
+                    source=self.name,
+                )
+            cap = self.socq.max_results_per_call()
+            eff_limit = max(1, min(cap, int(limit) if limit > 0 else cap))
+            ttl = self.socq.feed_ttl_sec()
+            rows, meta, hit, ts = await self.socq.run_task(
+                "youtube/trending-videos",
+                {
+                    "category": "Science & Technology",
+                    "region": "US",
+                    "results_limit": eff_limit,
+                },
+                ttl_sec=ttl,
+                force_refresh=force_refresh,
+                source=self.name,
+                limit=eff_limit,
+            )
+            mapped = [
+                it
+                for idx, row in enumerate(rows)
+                if (it := _map_socq_yt_item(row, rank_idx=idx, total=len(rows), tag="trending")) is not None
+            ]
+            ordered = _sort_and_slice(mapped, min_score=min_score, sort_by=sort_by, limit=eff_limit)
+            hours = max(1, ttl // 3600)
+            warn = (
+                f"YouTube trending via SocQ (cached {hours}h)"
+                if hit
+                else f"YouTube trending via SocQ (credits used: {meta.get('credits_amount')}; cached {hours}h)"
+            )
+            return ProviderFetchResult(
+                items=ordered,
+                status=SourceStatus(
+                    source=self.name,
+                    ok=True,
+                    enabled=True,
+                    cache_hit=hit,
+                    item_count=len(ordered),
+                    fetched_at=ts,
+                    warning=warn,
+                ),
+                source_urls=["https://api.socq.ai/v1/youtube/trending-videos"],
+            )
+
+        channels = self._get_channels()
         selected: dict[str, dict[str, str]] = {}
         if cat and cat.lower() != "all":
             matched_key = next((k for k in channels if k.lower() == cat.lower()), None)
@@ -683,6 +801,52 @@ class YouTubeProvider(BaseProvider):
 
         api_key = os.environ.get("YOUTUBE_API_KEY", "").strip()
         if not api_key:
+            socq_fallback_err: str | None = None
+            if self.socq.is_configured():
+                try:
+                    cap = self.socq.max_results_per_call()
+                    eff_limit = max(1, min(cap, int(limit) if limit > 0 else cap))
+                    ttl = self.socq.search_ttl_sec()
+                    rows, meta, hit, ts = await self.socq.run_task(
+                        "youtube/search",
+                        {
+                            "query": q,
+                            "sort_by": "relevance",
+                            "results_limit": eff_limit,
+                        },
+                        ttl_sec=ttl,
+                        force_refresh=force_refresh,
+                        source=self.name,
+                        limit=eff_limit,
+                    )
+                    socq_items = [
+                        it
+                        for idx, row in enumerate(rows)
+                        if (it := _map_socq_yt_item(row, rank_idx=idx, total=len(rows), tag="search")) is not None
+                    ]
+                    ordered = _sort_and_slice(socq_items, min_score=min_score, sort_by="score", limit=eff_limit)
+                    hours = max(1, ttl // 3600)
+                    warn = (
+                        f"YOUTUBE_API_KEY is not set; used SocQ YouTube search (cached {hours}h)"
+                        if hit
+                        else f"YOUTUBE_API_KEY is not set; used SocQ YouTube search (credits used: {meta.get('credits_amount')}; cached {hours}h)"
+                    )
+                    return ProviderFetchResult(
+                        items=ordered,
+                        status=SourceStatus(
+                            source=self.name,
+                            ok=True,
+                            enabled=True,
+                            cache_hit=hit,
+                            item_count=len(ordered),
+                            fetched_at=ts,
+                            warning=warn,
+                        ),
+                        source_urls=["https://api.socq.ai/v1/youtube/search"],
+                    )
+                except Exception as exc:
+                    socq_fallback_err = _redact(str(exc), _build_secret_list())[:160]
+
             feed_res = await self.fetch_feed(
                 limit=100,
                 sort_by="date",
@@ -700,6 +864,8 @@ class YouTubeProvider(BaseProvider):
                 "YOUTUBE_API_KEY is not set; searched locally across subscribed YouTube channel feeds only. "
                 "Set YOUTUBE_API_KEY to enable global YouTube search."
             )
+            if socq_fallback_err:
+                warning = f"SocQ YouTube search failed ({socq_fallback_err}); {warning}"
             if feed_res.status.warning:
                 warning = f"{warning} ({feed_res.status.warning})"
             return ProviderFetchResult(
@@ -994,10 +1160,44 @@ class YouTubeProvider(BaseProvider):
                     err_msg = err_msg[:219] + "…"
                 transcript_error = f"{err_name}: {err_msg}" if err_msg else err_name
 
+        warning_parts: list[str] = []
+        # Fallback to SocQ YouTube Transcripts API when free captions fail and SOCQ_API_KEY is set.
+        if not transcript_text and self.socq.is_configured():
+            try:
+                socq_items, socq_meta, socq_hit, socq_ts = await self.socq.run_task(
+                    "youtube/transcripts",
+                    {"urls": [watch_url], "language": "en"},
+                    ttl_sec=self._TRANSCRIPT_TTL,
+                    force_refresh=force_refresh,
+                    source=self.name,
+                    limit=5,
+                )
+                socq_text = ""
+                if socq_items and isinstance(socq_items[0], dict):
+                    socq_text = str(socq_items[0].get("text") or "").strip()
+                if socq_text:
+                    transcript_text = socq_text
+                    transcript_cache_hit = socq_hit
+                    fetched_at = socq_ts
+                    if cache is not None and hasattr(cache, "set") and not socq_hit:
+                        try:
+                            cache.set(transcript_cache_key, transcript_text)
+                        except Exception:
+                            pass
+                    credits_used = socq_meta.get("credits_amount")
+                    note = (
+                        "Free YouTube captions were unavailable; fetched transcript via SocQ fallback (cached 24h)"
+                        if socq_hit
+                        else f"Free YouTube captions were unavailable; fetched transcript via SocQ fallback (credits used: {credits_used}; cached 24h)"
+                    )
+                    warning_parts.append(note)
+            except Exception as socq_exc:
+                err_txt = _redact(str(socq_exc), secrets)[:160]
+                warning_parts.append(f"SocQ transcript fallback failed: {err_txt}")
+
         # Gather best-effort video metadata (non-fatal)
         meta: dict[str, Any] = self._lookup_cached_rss_meta(vid)
         comments: list[dict[str, Any]] = []
-        warning_parts: list[str] = []
 
         if api_key:
             try:
@@ -1109,8 +1309,13 @@ class YouTubeProvider(BaseProvider):
         sections.append("")
 
         if description:
+            desc_text = description
+            if transcript_text:
+                desc_cap = max(300, max_chars // 4)
+                if len(desc_text) > desc_cap:
+                    desc_text = desc_text[: desc_cap - 1].rstrip() + "…"
             sections.append("## Description")
-            sections.append(description)
+            sections.append(desc_text)
             sections.append("")
 
         if transcript_text:
