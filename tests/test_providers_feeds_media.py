@@ -517,7 +517,11 @@ class RedditOAuthProviderTest(unittest.IsolatedAsyncioTestCase):
         tmp, cfg = _temp_config()
         try:
             reddit = RedditOAuthProvider(cfg, FakeFetcher({}))
-            with patch.dict(os.environ, {"REDDIT_CLIENT_ID": "", "REDDIT_CLIENT_SECRET": ""}, clear=False):
+            with patch.dict(
+                os.environ,
+                {"REDDIT_CLIENT_ID": "", "REDDIT_CLIENT_SECRET": "", "SOCQ_API_KEY": ""},
+                clear=False,
+            ):
                 enabled, reason = reddit.is_enabled(cfg)
                 self.assertFalse(enabled)
                 self.assertIn("REDDIT_CLIENT_ID", reason)

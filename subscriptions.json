@@ -9,8 +9,41 @@
       "lobsters",
       "github",
       "substack",
+      "youtube"
+    ],
+    "ai-pro": [
+      "x:ai-ml",
+      "hn",
+      "bsky:mlsky",
+      "mastodon:sigmoid.social",
+      "hf",
+      "lobsters",
+      "github",
+      "substack",
       "youtube",
+      "reddit",
+      "linkedin"
+    ],
+    "social-pulse": [
+      "x:ai-ml",
+      "bsky:mlsky",
+      "mastodon:sigmoid.social",
+      "reddit",
+      "linkedin",
+      "threads"
+    ],
+    "cn-social": [
+      "v2ex",
+      "sspai",
+      "newsnow",
+      "rednote",
+      "douyin"
+    ],
+    "reddit-focus": [
       "reddit"
+    ],
+    "rednote-focus": [
+      "rednote"
     ],
     "dev-infra": [
       "x:tech-development",
@@ -57,7 +90,20 @@
       "sspai",
       "newsnow",
       "custom_rss",
-      "reddit"
+      "reddit",
+      "rednote",
+      "linkedin",
+      "threads",
+      "telegram",
+      "douyin",
+      "tiktok",
+      "instagram",
+      "facebook",
+      "pinterest",
+      "twitch",
+      "kwai",
+      "snapchat",
+      "truth_social"
     ]
   },
   "youtube_channels": {
@@ -148,11 +194,26 @@
     "sama",
     "claudeai"
   ],
+  "linkedin_profiles": [],
+  "threads_users": [],
+  "telegram_channels": [
+    "https://t.me/durov"
+  ],
+  "douyin_users": [],
+  "facebook_pages": [
+    "https://www.facebook.com/Meta"
+  ],
   "filters": {
     "mute_keywords": [],
     "mute_domains": [],
     "min_views_x": 50,
     "min_points_hn": 80,
     "min_likes_bsky": 30
+  },
+  "socq": {
+    "max_results_per_call": 20,
+    "feed_ttl_sec": 7200,
+    "search_ttl_sec": 3600,
+    "detail_ttl_sec": 86400
   }
 }

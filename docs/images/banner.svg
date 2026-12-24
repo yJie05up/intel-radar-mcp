@@ -87,22 +87,22 @@
       <!-- Eyebrow pill -->
       <rect x="0" y="-42" width="232" height="26" rx="13" fill="#132A3E" stroke="#38BDF8" stroke-opacity="0.4" stroke-width="1"/>
       <circle cx="16" cy="-29" r="3.5" fill="#34D399"/>
-      <text x="29" y="-24" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" letter-spacing="0.4">LOCAL STDIO MCP · v2.0.0</text>
+      <text x="29" y="-24" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" letter-spacing="0.4">LOCAL STDIO MCP · v2.2.0</text>
 
       <!-- Main title -->
       <text x="0" y="42" fill="url(#title-grad)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="60" font-weight="800" letter-spacing="-1.2">intel-radar-mcp</text>
 
       <!-- Subtitle -->
-      <text x="2" y="84" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="500" letter-spacing="0.2">18 Sources · 6 MCP Tools · Cross-Platform Consensus</text>
+      <text x="2" y="84" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="500" letter-spacing="0.2">31 Sources · 6 MCP Tools · Cross-Platform Consensus</text>
 
       <!-- Compact source dot legend -->
       <g transform="translate(2, 122)">
         <circle cx="5" cy="-4" r="4" fill="#38BDF8"/>
-        <text x="17" y="0" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">Social · Tech · AI Research</text>
-        <circle cx="238" cy="-4" r="4" fill="#34D399"/>
-        <text x="250" y="0" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">Editorial · Video</text>
-        <circle cx="392" cy="-4" r="4" fill="#FBBF24"/>
-        <text x="404" y="0" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">CN Pulse · OAuth2</text>
+        <text x="17" y="0" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">17 Free Open Sources</text>
+        <circle cx="192" cy="-4" r="4" fill="#34D399"/>
+        <text x="204" y="0" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">Reddit · Rednote</text>
+        <circle cx="348" cy="-4" r="4" fill="#FBBF24"/>
+        <text x="360" y="0" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">12 SocQ Platforms</text>
       </g>
     </g>
 

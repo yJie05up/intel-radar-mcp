@@ -9,7 +9,7 @@ import re
 import time
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from lxml import html as lxml_html
 
@@ -78,8 +78,13 @@ def _redact_url_creds(text: str, raw_url: str, safe_url: str) -> str:
         out = out.replace(raw_url, safe_url)
         try:
             parts = urlsplit(raw_url)
-            secrets = [s for s in (parts.password, parts.username) if s]
-            for secret in sorted(set(secrets), key=len, reverse=True):
+            secrets: list[str] = []
+            for item in (parts.password, parts.username):
+                if not item:
+                    continue
+                secrets.append(item)
+                secrets.append(unquote(item))
+            for secret in sorted({s for s in secrets if len(s) >= 4}, key=len, reverse=True):
                 if secret in out:
                     out = out.replace(secret, "[REDACTED]")
         except ValueError:

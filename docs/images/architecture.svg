@@ -32,36 +32,35 @@
 
   <!-- Header -->
   <text class="title" x="32" y="38">intel-radar-mcp · Pipeline Architecture</text>
-  <text class="subtitle" x="32" y="57">Single local stdio MCP process aggregating 18 sources into one deduplicated signal pool</text>
+  <text class="subtitle" x="32" y="57">Single local stdio MCP process aggregating 31 sources (17 free + dual reddit + rednote + 12 SocQ social platforms)</text>
 
-  <!-- Column 1: 18 Sources -->
+  <!-- Column 1: 31 Sources -->
   <rect class="col" x="28" y="78" width="248" height="338" rx="12"/>
-  <text class="col-hdr" x="44" y="102">1. 18 SOURCES (7 GROUPS)</text>
+  <text class="col-hdr" x="44" y="102">1. 31 SOURCES (FREE + SOCQ*)</text>
 
   <rect class="card" x="42" y="114" width="220" height="40" rx="7"/>
-  <text class="label" x="54" y="131">Social</text>
-  <text class="meta" x="54" y="146">x · bsky · mastodon · reddit*</text>
+  <text class="label" x="54" y="131">Social &amp; Research</text>
+  <text class="meta" x="54" y="146">x · bsky · mastodon · hf · reddit*</text>
 
   <rect class="card" x="42" y="161" width="220" height="40" rx="7"/>
   <text class="label" x="54" y="178">Tech &amp; Open Source</text>
   <text class="meta" x="54" y="193">hn · lobsters · github · devto</text>
 
-  <rect class="card" x="42" y="208" width="220" height="40" rx="7"/>
-  <text class="label" x="54" y="225">AI Research</text>
-  <text class="meta" x="54" y="240">hf (papers + trending models)</text>
+  <rect class="card" x="42" y="208" width="220" height="44" rx="7"/>
+  <text class="label" x="54" y="225">Editorial &amp; RSS</text>
+  <text class="meta" x="54" y="240">substack · techmeme · producthunt</text>
+  <text class="meta" x="54" y="249" opacity="0.9">lesswrong · custom_rss</text>
 
-  <rect class="card" x="42" y="255" width="220" height="44" rx="7"/>
-  <text class="label" x="54" y="272">Editorial &amp; RSS</text>
-  <text class="meta" x="54" y="287">substack · techmeme · producthunt</text>
-  <text class="meta" x="54" y="295" opacity="0.9">lesswrong · custom_rss</text>
+  <rect class="card" x="42" y="259" width="220" height="40" rx="7"/>
+  <text class="label" x="54" y="276">Video &amp; CN Free</text>
+  <text class="meta" x="54" y="291">youtube* · v2ex · sspai · newsnow</text>
 
-  <rect class="card" x="42" y="306" width="220" height="40" rx="7"/>
-  <text class="label" x="54" y="323">Video</text>
-  <text class="meta" x="54" y="338">youtube (RSS + captions + API*)</text>
-
-  <rect class="card" x="42" y="353" width="220" height="40" rx="7"/>
-  <text class="label" x="54" y="370">Chinese Pulse</text>
-  <text class="meta" x="54" y="385">v2ex · sspai · newsnow</text>
+  <rect class="card-accent-amber" x="42" y="306" width="220" height="87" rx="7"/>
+  <text class="label" x="54" y="325">Opt-in SocQ Platforms (13*)</text>
+  <text class="meta" x="54" y="342">rednote · linkedin · threads</text>
+  <text class="meta" x="54" y="357">telegram · douyin · tiktok · ig</text>
+  <text class="meta" x="54" y="372">fb · pinterest · twitch · kwai</text>
+  <text class="meta" x="54" y="386">snapchat · truth_social</text>
 
   <!-- Arrow 1 -> 2 -->
   <line x1="276" y1="247" x2="306" y2="247" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrow-cyan)"/>
@@ -88,7 +87,7 @@
   <rect class="card" x="324" y="328" width="206" height="58" rx="8"/>
   <text class="label" x="336" y="349">subscriptions.json</text>
   <text class="meta" x="336" y="366">mtime_ns hot reload</text>
-  <text class="meta" x="336" y="379">7 presets · mute rules · feeds</text>
+  <text class="meta" x="336" y="379">12 presets · mute rules · feeds</text>
 
   <!-- Arrow 2 -> 3 -->
   <line x1="544" y1="247" x2="574" y2="247" stroke="#34D399" stroke-width="2" marker-end="url(#arrow-emerald)"/>
@@ -141,5 +140,5 @@
   <text class="meta" x="874" y="384">Envelope: {ok, data, meta | error}</text>
 
   <!-- Footer legend -->
-  <text class="foot" x="32" y="438">* reddit requires official OAuth2 env vars (REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET); youtube Data API search requires optional YOUTUBE_API_KEY.</text>
+  <text class="foot" x="32" y="438">* reddit uses free OAuth2 when configured, else SOCQ_API_KEY; optional SOCQ_API_KEY enables 13 paid platforms &amp; fallbacks; YOUTUBE_API_KEY enables Data API search.</text>
 </svg>

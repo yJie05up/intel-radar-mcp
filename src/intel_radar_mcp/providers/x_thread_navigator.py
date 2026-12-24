@@ -20,6 +20,7 @@ from ..http_base import (
     truncate_markdown,
 )
 from ..models import KNOWN_X_TOPICS, RadarError, SignalDetail, SignalItem, SourceStatus
+from ..socq_client import SocQClient
 from .base import BaseProvider, ProviderFetchResult
 
 _BASE_URL = "https://threadnavigator.com"
@@ -1439,9 +1440,117 @@ class XThreadNavigatorProvider(BaseProvider):
     supports_author = True
     supports_read = True
 
-    def __init__(self, config: ConfigManager, fetcher: HttpFetcher) -> None:
+    def __init__(
+        self,
+        config: ConfigManager,
+        fetcher: HttpFetcher,
+        socq: SocQClient | None = None,
+    ) -> None:
         self.config = config
         self.fetcher = fetcher
+        self.socq = socq if socq is not None else SocQClient(config, getattr(fetcher, "cache", None))
+
+    def _socq_cap(self, limit: int) -> int:
+        cap = self.socq.max_results_per_call()
+        return max(1, min(cap, int(limit) if limit > 0 else cap))
+
+    @staticmethod
+    def _socq_note(task_meta: dict[str, Any], hit: bool, ttl_sec: int, label: str) -> str:
+        hours = max(1, ttl_sec // 3600)
+        if hit:
+            return f"{label} via SocQ (cached {hours}h)"
+        credits = task_meta.get("credits_amount")
+        return f"{label} via SocQ (credits used: {credits}; cached {hours}h)"
+
+    def _map_socq_x_item(
+        self,
+        row: dict[str, Any],
+        *,
+        rank_idx: int,
+        total: int,
+        content_type: str = "post",
+    ) -> SignalItem | None:
+        if not isinstance(row, dict):
+            return None
+        url = str(row.get("url") or "").strip()
+        raw_id = str(row.get("id") or "").strip()
+        text = str(row.get("text") or row.get("title") or row.get("name") or "").strip()
+        keyword = str(row.get("keyword") or row.get("trend") or "").strip()
+        title = str(row.get("title") or keyword or "").strip()
+        if not title and text:
+            first = re.sub(r"\s+", " ", text).strip()
+            title = first[:90] + ("…" if len(first) > 90 else "")
+        if not url and keyword:
+            url = f"https://x.com/search?q={quote_plus(keyword)}"
+        if not raw_id and url:
+            m = re.search(r"/status/(\d+)", url)
+            raw_id = m.group(1) if m else url.rstrip("/").split("/")[-1][:24]
+        if not raw_id and not title:
+            return None
+        if not title:
+            title = f"X {content_type} {raw_id}"
+        author_raw = row.get("author")
+        author = ""
+        if isinstance(author_raw, dict):
+            uname = str(author_raw.get("username") or author_raw.get("handle") or "").strip().lstrip("@")
+            author = f"@{uname}" if uname else str(author_raw.get("name") or "").strip()
+        elif isinstance(author_raw, str):
+            author = author_raw.strip()
+
+        metrics_raw = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+        metrics: dict[str, Any] = {}
+        for src_k, dst_k in (
+            ("views_count", "views"),
+            ("likes_count", "likes"),
+            ("retweets_count", "reposts"),
+            ("reposts_count", "reposts"),
+            ("replies_count", "replies"),
+            ("comments_count", "replies"),
+            ("bookmarks_count", "bookmarks"),
+        ):
+            val = metrics_raw.get(src_k)
+            if val is not None:
+                try:
+                    metrics[dst_k] = int(float(str(val).replace(",", "")))
+                except (TypeError, ValueError):
+                    pass
+
+        weighted = (
+            int(metrics.get("likes", 0))
+            + 2 * int(metrics.get("reposts", 0))
+            + 2 * int(metrics.get("replies", 0))
+            + int(metrics.get("bookmarks", 0))
+        )
+        if weighted > 0:
+            score = normalize_signal_score(float(weighted), 5000.0)
+        elif metrics.get("views", 0):
+            score = normalize_signal_score(float(metrics["views"]), 100_000.0)
+        else:
+            span = max(1, total - 1)
+            score = round(65.0 - (30.0 * rank_idx / span), 1)
+
+        summary = re.sub(r"\s+", " ", text).strip()
+        if len(summary) > 360:
+            summary = summary[:359].rstrip() + "…"
+
+        return SignalItem(
+            id=f"x:{raw_id or rank_idx}",
+            source=self.name,
+            title=title,
+            url=url or f"https://x.com/i/status/{raw_id}",
+            canonical_url=canonicalize_url(url) if url.startswith(("http://", "https://")) else url,
+            discussion_url=url or None,
+            author=author,
+            summary=summary,
+            published_at=str(row.get("published_at") or row.get("created_at") or "").strip() or None,
+            content_type=content_type,
+            tags=["x", "socq"],
+            metrics=metrics,
+            signal_score=score,
+            consensus_count=1,
+            matched_sources=[self.name],
+            extra={"backend": "socq"},
+        )
 
     def _validate_topic(self, topic: str | None) -> str | None:
         if topic is None:
@@ -1481,6 +1590,45 @@ class XThreadNavigatorProvider(BaseProvider):
         force_refresh: bool = False,
     ) -> ProviderFetchResult:
         del timeframe
+        if (category or "").strip().lower() == "native-trends":
+            if not self.socq.is_configured():
+                raise RadarError(
+                    "disabled",
+                    "Set SOCQ_API_KEY env var to fetch native X trends via SocQ.",
+                    source=self.name,
+                )
+            eff_limit = self._socq_cap(limit)
+            ttl = self.socq.feed_ttl_sec()
+            # OpenAPI: x/trends requires results_limit >= 20.
+            rows, meta, hit, ts = await self.socq.run_task(
+                "x/trends",
+                {"woeids": [1], "results_limit": max(20, eff_limit)},
+                ttl_sec=ttl,
+                force_refresh=force_refresh,
+                source=self.name,
+                limit=eff_limit,
+            )
+            mapped = [
+                it
+                for idx, row in enumerate(rows)
+                if (it := self._map_socq_x_item(row, rank_idx=idx, total=len(rows), content_type="trend")) is not None
+                and it.signal_score >= float(min_score)
+            ]
+            selected = mapped[:eff_limit]
+            return ProviderFetchResult(
+                items=selected,
+                status=SourceStatus(
+                    source=self.name,
+                    ok=True,
+                    enabled=True,
+                    cache_hit=hit,
+                    item_count=len(selected),
+                    fetched_at=ts,
+                    warning=self._socq_note(meta, hit, ttl, "Native X trends"),
+                ),
+                source_urls=["https://api.socq.ai/v1/x/trends"],
+            )
+
         slug = self._validate_topic(category)
         ct = self._validate_content_type(content_type)
         pages = max(1, min(5, int(pages)))
@@ -1616,50 +1764,56 @@ class XThreadNavigatorProvider(BaseProvider):
         source_urls: list[str] = []
         all_cache_hit = True
         latest_fetched_at = 0.0
+        primary_err: RadarError | None = None
 
-        for page_num in (1, 2):
-            if articles_only:
-                url = f"{_BASE_URL}/articles/?search={encoded_q}&trending=true"
-                default_ct = "article"
-            else:
-                url = f"{_BASE_URL}/thread/?search={encoded_q}&trending=true"
-                default_ct = "thread"
-            if page_num > 1:
-                url += f"&page={page_num}"
+        try:
+            for page_num in (1, 2):
+                if articles_only:
+                    url = f"{_BASE_URL}/articles/?search={encoded_q}&trending=true"
+                    default_ct = "article"
+                else:
+                    url = f"{_BASE_URL}/thread/?search={encoded_q}&trending=true"
+                    default_ct = "thread"
+                if page_num > 1:
+                    url += f"&page={page_num}"
 
-            raw_html, hit, fetched_at = await self.fetcher.fetch_text(
-                url,
-                ttl_sec=_LIST_TTL_SEC,
-                force_refresh=force_refresh,
-                source=self.name,
-                check_cf=True,
-            )
-            source_urls.append(url)
-            all_cache_hit = all_cache_hit and hit
-            latest_fetched_at = max(latest_fetched_at, fetched_at)
-
-            doc = _parse_doc(raw_html, url=url)
-            if page_num == 1 and _get_main(doc) is None:
-                raise RadarError(
-                    "parse_error",
-                    "Missing <main> element on search page; Thread Navigator HTML may have changed",
+                raw_html, hit, fetched_at = await self.fetcher.fetch_text(
+                    url,
+                    ttl_sec=_LIST_TTL_SEC,
+                    force_refresh=force_refresh,
                     source=self.name,
+                    check_cf=True,
+                )
+                source_urls.append(url)
+                all_cache_hit = all_cache_hit and hit
+                latest_fetched_at = max(latest_fetched_at, fetched_at)
+
+                doc = _parse_doc(raw_html, url=url)
+                if page_num == 1 and _get_main(doc) is None:
+                    raise RadarError(
+                        "parse_error",
+                        "Missing <main> element on search page; Thread Navigator HTML may have changed",
+                        source=self.name,
+                        url=url,
+                    )
+
+                page_cards, has_next = _parse_list_page(
+                    raw_html,
+                    default_content_type=default_ct,
+                    rank_offset=len(raw_cards),
                     url=url,
                 )
+                for card in page_cards:
+                    if card["thread_id"] not in seen_ids:
+                        seen_ids.add(card["thread_id"])
+                        raw_cards.append(card)
 
-            page_cards, has_next = _parse_list_page(
-                raw_html,
-                default_content_type=default_ct,
-                rank_offset=len(raw_cards),
-                url=url,
-            )
-            for card in page_cards:
-                if card["thread_id"] not in seen_ids:
-                    seen_ids.add(card["thread_id"])
-                    raw_cards.append(card)
-
-            if not has_next:
-                break
+                if not has_next:
+                    break
+        except RadarError as exc:
+            if exc.code not in ("blocked", "parse_error") or not self.socq.is_configured():
+                raise
+            primary_err = exc
 
         items = [_card_to_signal(card) for card in raw_cards]
         if articles_only:
@@ -1669,7 +1823,62 @@ class XThreadNavigatorProvider(BaseProvider):
         items = [it for it in items if it.signal_score >= threshold]
         items.sort(key=lambda it: (-it.signal_score, int(it.extra.get("site_rank", 9999))))
 
-        warning: str | None = None
+        if (primary_err is not None or (not items and not raw_cards)) and self.socq.is_configured():
+            try:
+                eff_limit = self._socq_cap(limit)
+                ttl = self.socq.search_ttl_sec()
+                rows, meta, hit, ts = await self.socq.run_task(
+                    "x/search",
+                    {"query": clean_query, "results_limit": eff_limit, "sort_by": "top"},
+                    ttl_sec=ttl,
+                    force_refresh=force_refresh,
+                    source=self.name,
+                    limit=eff_limit,
+                )
+                socq_items = [
+                    it
+                    for idx, row in enumerate(rows)
+                    if (it := self._map_socq_x_item(row, rank_idx=idx, total=len(rows), content_type="post")) is not None
+                    and it.signal_score >= threshold
+                ]
+                socq_items.sort(key=lambda it: it.signal_score, reverse=True)
+                selected = socq_items[:eff_limit]
+                reason = primary_err.code if primary_err is not None else "no Thread Navigator results"
+                return ProviderFetchResult(
+                    items=selected,
+                    status=SourceStatus(
+                        source=self.name,
+                        ok=True,
+                        enabled=True,
+                        cache_hit=hit,
+                        item_count=len(selected),
+                        fetched_at=ts,
+                        warning=self._socq_note(meta, hit, ttl, f"Thread Navigator fallback ({reason})"),
+                    ),
+                    source_urls=[*source_urls, "https://api.socq.ai/v1/x/search"],
+                )
+            except RadarError as socq_exc:
+                if primary_err is not None:
+                    raise primary_err from socq_exc
+                warning = f"No X search results found for {clean_query!r}; SocQ fallback failed: {socq_exc.message}"
+                return ProviderFetchResult(
+                    items=[],
+                    status=SourceStatus(
+                        source=self.name,
+                        ok=True,
+                        enabled=True,
+                        cache_hit=all_cache_hit,
+                        item_count=0,
+                        fetched_at=latest_fetched_at or time.time(),
+                        warning=warning,
+                    ),
+                    source_urls=source_urls,
+                )
+
+        if primary_err is not None:
+            raise primary_err
+
+        warning = None
         if not items:
             if not raw_cards:
                 warning = f"No X search results found for {clean_query!r}."
@@ -1724,58 +1933,107 @@ class XThreadNavigatorProvider(BaseProvider):
         source_urls: list[str] = []
         all_cache_hit = True
         latest_fetched_at = 0.0
+        primary_err: RadarError | None = None
 
-        for page_num in (1, 2):
-            url = f"{_BASE_URL}/author/{slug}/"
-            if page_num > 1:
-                url += f"?page={page_num}"
+        try:
+            for page_num in (1, 2):
+                url = f"{_BASE_URL}/author/{slug}/"
+                if page_num > 1:
+                    url += f"?page={page_num}"
 
-            raw_html, hit, fetched_at = await self.fetcher.fetch_text(
-                url,
-                ttl_sec=_LIST_TTL_SEC,
-                force_refresh=force_refresh,
-                source=self.name,
-                check_cf=True,
-            )
-            source_urls.append(url)
-            all_cache_hit = all_cache_hit and hit
-            latest_fetched_at = max(latest_fetched_at, fetched_at)
+                raw_html, hit, fetched_at = await self.fetcher.fetch_text(
+                    url,
+                    ttl_sec=_LIST_TTL_SEC,
+                    force_refresh=force_refresh,
+                    source=self.name,
+                    check_cf=True,
+                )
+                source_urls.append(url)
+                all_cache_hit = all_cache_hit and hit
+                latest_fetched_at = max(latest_fetched_at, fetched_at)
 
-            if page_num == 1:
-                doc = _parse_doc(raw_html, url=url)
-                if _get_main(doc) is None:
-                    raise RadarError(
-                        "parse_error",
-                        "Missing <main> element on author page; Thread Navigator HTML may have changed",
-                        source=self.name,
-                        url=url,
-                    )
-                profile = _parse_author_profile(raw_html, slug, url=url)
+                if page_num == 1:
+                    doc = _parse_doc(raw_html, url=url)
+                    if _get_main(doc) is None:
+                        raise RadarError(
+                            "parse_error",
+                            "Missing <main> element on author page; Thread Navigator HTML may have changed",
+                            source=self.name,
+                            url=url,
+                        )
+                    profile = _parse_author_profile(raw_html, slug, url=url)
 
-            page_cards, has_next = _parse_list_page(
-                raw_html,
-                default_content_type="thread",
-                rank_offset=len(raw_cards),
-                url=url,
-            )
-            profile_handle = (profile.get("handle") or "").strip()
-            if profile_handle and not profile_handle.startswith("@"):
-                profile_handle = f"@{profile_handle}"
-            for card in page_cards:
-                tid = card["thread_id"]
-                if tid not in seen_ids:
-                    if not card["author_handle"] and profile_handle:
-                        card["author_handle"] = profile_handle
-                        card["x_url"] = _build_x_url(profile_handle, tid)
-                    seen_ids.add(tid)
-                    raw_cards.append(card)
+                page_cards, has_next = _parse_list_page(
+                    raw_html,
+                    default_content_type="thread",
+                    rank_offset=len(raw_cards),
+                    url=url,
+                )
+                profile_handle = (profile.get("handle") or "").strip()
+                if profile_handle and not profile_handle.startswith("@"):
+                    profile_handle = f"@{profile_handle}"
+                for card in page_cards:
+                    tid = card["thread_id"]
+                    if tid not in seen_ids:
+                        if not card["author_handle"] and profile_handle:
+                            card["author_handle"] = profile_handle
+                            card["x_url"] = _build_x_url(profile_handle, tid)
+                        seen_ids.add(tid)
+                        raw_cards.append(card)
 
-            if not has_next:
-                break
+                if not has_next:
+                    break
+        except RadarError as exc:
+            if exc.code not in ("not_found", "blocked", "parse_error") or not self.socq.is_configured():
+                raise
+            primary_err = exc
 
         items = [_card_to_signal(card) for card in raw_cards]
         items = [it for it in items if it.signal_score >= threshold]
         items.sort(key=lambda it: int(it.extra.get("site_rank", 9999)))
+
+        if (primary_err is not None or (not items and not raw_cards)) and self.socq.is_configured():
+            try:
+                eff_limit = self._socq_cap(limit)
+                ttl = self.socq.feed_ttl_sec()
+                rows, meta, hit, ts = await self.socq.run_task(
+                    "x/user-posts",
+                    {"usernames": [slug], "results_limit": eff_limit},
+                    ttl_sec=ttl,
+                    force_refresh=force_refresh,
+                    source=self.name,
+                    limit=eff_limit,
+                )
+                socq_items = [
+                    it
+                    for idx, row in enumerate(rows)
+                    if (it := self._map_socq_x_item(row, rank_idx=idx, total=len(rows), content_type="post")) is not None
+                    and it.signal_score >= threshold
+                ]
+                selected = socq_items[:eff_limit]
+                reason = primary_err.code if primary_err is not None else "no Thread Navigator threads"
+                return (
+                    profile,
+                    ProviderFetchResult(
+                        items=selected,
+                        status=SourceStatus(
+                            source=self.name,
+                            ok=True,
+                            enabled=True,
+                            cache_hit=hit,
+                            item_count=len(selected),
+                            fetched_at=ts,
+                            warning=self._socq_note(meta, hit, ttl, f"Author posts fallback ({reason})"),
+                        ),
+                        source_urls=[*source_urls, "https://api.socq.ai/v1/x/user-posts"],
+                    ),
+                )
+            except RadarError as socq_exc:
+                if primary_err is not None:
+                    raise primary_err from socq_exc
+
+        if primary_err is not None:
+            raise primary_err
 
         warning: str | None = None
         if not items:
@@ -1834,22 +2092,128 @@ class XThreadNavigatorProvider(BaseProvider):
             raise RadarError("invalid_argument", "max_chars must be > 0", source=self.name)
 
         url = f"{_BASE_URL}/thread/{thread_id}/"
-        raw_html, cache_hit, fetched_at = await self.fetcher.fetch_text(
-            url,
-            ttl_sec=_DETAIL_TTL_SEC,
-            force_refresh=force_refresh,
-            source=self.name,
-            check_cf=True,
-        )
-        detail = _parse_thread_detail(raw_html, thread_id=thread_id, max_chars=max_chars, url=url)
-        return (
-            detail,
-            SourceStatus(
+        try:
+            raw_html, cache_hit, fetched_at = await self.fetcher.fetch_text(
+                url,
+                ttl_sec=_DETAIL_TTL_SEC,
+                force_refresh=force_refresh,
                 source=self.name,
-                ok=True,
-                enabled=True,
-                cache_hit=cache_hit,
-                item_count=1,
-                fetched_at=fetched_at,
-            ),
-        )
+                check_cf=True,
+            )
+            detail = _parse_thread_detail(raw_html, thread_id=thread_id, max_chars=max_chars, url=url)
+            return (
+                detail,
+                SourceStatus(
+                    source=self.name,
+                    ok=True,
+                    enabled=True,
+                    cache_hit=cache_hit,
+                    item_count=1,
+                    fetched_at=fetched_at,
+                ),
+            )
+        except RadarError as exc:
+            if exc.code not in ("not_found", "blocked", "parse_error") or not self.socq.is_configured():
+                raise
+            raw_target = (url_or_id or "").strip()
+            parsed = urlparse(raw_target)
+            x_url = (
+                raw_target
+                if is_exact_host((parsed.hostname or "").lower(), _X_HOSTS)
+                else f"https://x.com/i/status/{thread_id}"
+            )
+            ttl = self.socq.detail_ttl_sec()
+            cap = min(self.socq.max_results_per_call(), 20)
+            rows: list[dict[str, Any]] = []
+            meta: dict[str, Any] = {}
+            hit = False
+            ts = time.time()
+            used_ep = "x/thread-context"
+            try:
+                rows, meta, hit, ts = await self.socq.run_task(
+                    "x/thread-context",
+                    {"urls": [x_url], "results_limit": cap},
+                    ttl_sec=ttl,
+                    force_refresh=force_refresh,
+                    source=self.name,
+                    limit=cap,
+                )
+            except RadarError:
+                rows = []
+            if not rows:
+                used_ep = "x/posts"
+                try:
+                    rows, meta, hit, ts = await self.socq.run_task(
+                        "x/posts",
+                        {"urls": [x_url]},
+                        ttl_sec=ttl,
+                        force_refresh=force_refresh,
+                        source=self.name,
+                        limit=5,
+                    )
+                except RadarError as posts_exc:
+                    raise exc from posts_exc
+            if not rows:
+                raise exc
+
+            first = rows[0]
+            author_raw = first.get("author")
+            author = ""
+            if isinstance(author_raw, dict):
+                uname = str(author_raw.get("username") or author_raw.get("handle") or "").strip().lstrip("@")
+                author = f"@{uname}" if uname else str(author_raw.get("name") or "").strip()
+            elif isinstance(author_raw, str):
+                author = author_raw.strip()
+            lead_text = str(first.get("text") or "").strip()
+            title = str(first.get("title") or "").strip() or (
+                re.sub(r"\s+", " ", lead_text)[:90] if lead_text else f"X post {thread_id}"
+            )
+            published_at = str(first.get("published_at") or first.get("created_at") or "").strip() or None
+            metrics_raw = first.get("metrics") if isinstance(first.get("metrics"), dict) else {}
+            sections = [f"# {title}", "", f"- **URL**: {first.get('url') or x_url}"]
+            if author:
+                sections.append(f"- **Author**: {author}")
+            if published_at:
+                sections.append(f"- **Published**: {published_at}")
+            if metrics_raw:
+                sections.append(
+                    "- **Metrics**: " + " | ".join(f"{k}: {v}" for k, v in metrics_raw.items() if v is not None)
+                )
+            sections.append("")
+            for idx, post in enumerate(rows, start=1):
+                ptext = str(post.get("text") or "").strip()
+                if not ptext:
+                    continue
+                if len(rows) > 1:
+                    sections.append(f"### {idx}.\n\n{ptext}")
+                else:
+                    sections.append(ptext)
+                sections.append("")
+            markdown, truncated = truncate_markdown("\n".join(sections).strip(), max_chars)
+            warning = self._socq_note(meta, hit, ttl, f"Thread Navigator fallback ({exc.code} -> {used_ep})")
+            detail = SignalDetail(
+                id=f"x:{thread_id}",
+                source=self.name,
+                title=title,
+                url=str(first.get("url") or x_url),
+                author=author,
+                published_at=published_at,
+                content_type="thread" if len(rows) > 1 else "post",
+                tags=["x", "socq"],
+                metrics=dict(metrics_raw),
+                markdown=markdown,
+                truncated=truncated,
+                warning=warning,
+            )
+            return (
+                detail,
+                SourceStatus(
+                    source=self.name,
+                    ok=True,
+                    enabled=True,
+                    cache_hit=hit,
+                    item_count=1,
+                    fetched_at=ts,
+                    warning=warning,
+                ),
+            )

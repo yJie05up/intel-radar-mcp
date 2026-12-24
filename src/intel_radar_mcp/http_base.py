@@ -35,6 +35,7 @@ _DEFAULT_HEADERS: dict[str, str] = {
         "Chrome/131.0.0.0 Safari/537.36"
     ),
     "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7",
+    "Accept-Encoding": "gzip, deflate",
 }
 
 _CF_INTERSTITIAL_MARKERS: tuple[str, ...] = (
@@ -123,6 +124,24 @@ def truncate_markdown(text: str, max_chars: int) -> tuple[str, bool]:
     return (result, True)
 
 
+def _sanitize_cache_url(url: str) -> str:
+    """Strip embedded userinfo from URLs before persisting them in cache JSON."""
+    if not url or "@" not in url:
+        return url
+    try:
+        parts = urlsplit(url)
+        if not parts.hostname or (parts.username is None and parts.password is None):
+            return url
+        host = parts.hostname
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = parts.port
+        netloc = f"{host}:{port}" if port is not None else host
+        return parts._replace(netloc=netloc).geturl()
+    except ValueError:
+        return re.sub(r"(https?://)[^/@\s]+@", r"\1", url, flags=re.IGNORECASE)
+
+
 class DiskCache:
     """SHA-256 keyed atomic JSON disk cache."""
 
@@ -170,7 +189,7 @@ class DiskCache:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         path = self._entry_path(url)
         now = time.time()
-        payload = {"url": url, "fetched_at": now, "text": text}
+        payload = {"url": _sanitize_cache_url(url), "fetched_at": now, "text": text}
         tmp_path: str | None = None
         try:
             with tempfile.NamedTemporaryFile(

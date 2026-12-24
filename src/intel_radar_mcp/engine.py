@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -34,6 +35,21 @@ from .providers.editorial_rss import (
 )
 from .providers.open_social import BlueskyProvider, MastodonProvider
 from .providers.reddit import RedditOAuthProvider
+from .providers.rednote import RednoteProvider
+from .providers.socq_social import (
+    DouyinProvider,
+    FacebookProvider,
+    InstagramProvider,
+    KwaiProvider,
+    LinkedInProvider,
+    PinterestProvider,
+    SnapchatProvider,
+    TelegramProvider,
+    ThreadsProvider,
+    TikTokProvider,
+    TruthSocialProvider,
+    TwitchProvider,
+)
 from .providers.tech_community import (
     DevToProvider,
     GitHubTrendingProvider,
@@ -42,6 +58,7 @@ from .providers.tech_community import (
 )
 from .providers.x_thread_navigator import XThreadNavigatorProvider
 from .providers.youtube import YouTubeProvider
+from .socq_client import SocQClient
 
 logger = logging.getLogger(__name__)
 
@@ -49,11 +66,13 @@ logger = logging.getLogger(__name__)
 def build_default_registry(
     config: ConfigManager,
     fetcher: HttpFetcher,
+    socq: SocQClient | None = None,
 ) -> ProviderRegistry:
-    """Instantiate and register all 18 default intel-radar providers."""
+    """Instantiate and register all 31 default intel-radar providers."""
+    shared_socq = socq if socq is not None else SocQClient(config, getattr(fetcher, "cache", None))
     registry = ProviderRegistry()
     providers: list[BaseProvider] = [
-        XThreadNavigatorProvider(config, fetcher),
+        XThreadNavigatorProvider(config, fetcher, socq=shared_socq),
         BlueskyProvider(config, fetcher),
         MastodonProvider(config, fetcher),
         HackerNewsProvider(config, fetcher),
@@ -66,11 +85,24 @@ def build_default_registry(
         ProductHuntProvider(config, fetcher),
         LessWrongProvider(config, fetcher),
         CustomRSSProvider(config, fetcher),
-        YouTubeProvider(config, fetcher),
+        YouTubeProvider(config, fetcher, socq=shared_socq),
         V2EXProvider(config, fetcher),
         SspaiProvider(config, fetcher),
         NewsNowProvider(config, fetcher),
-        RedditOAuthProvider(config, fetcher),
+        RedditOAuthProvider(config, fetcher, socq=shared_socq),
+        RednoteProvider(config, fetcher, socq=shared_socq),
+        LinkedInProvider(config, fetcher, socq=shared_socq),
+        ThreadsProvider(config, fetcher, socq=shared_socq),
+        TelegramProvider(config, fetcher, socq=shared_socq),
+        DouyinProvider(config, fetcher, socq=shared_socq),
+        TikTokProvider(config, fetcher, socq=shared_socq),
+        InstagramProvider(config, fetcher, socq=shared_socq),
+        FacebookProvider(config, fetcher, socq=shared_socq),
+        PinterestProvider(config, fetcher, socq=shared_socq),
+        TwitchProvider(config, fetcher, socq=shared_socq),
+        KwaiProvider(config, fetcher, socq=shared_socq),
+        SnapchatProvider(config, fetcher, socq=shared_socq),
+        TruthSocialProvider(config, fetcher, socq=shared_socq),
     ]
     for provider in providers:
         registry.register(provider)
@@ -167,6 +199,33 @@ def _extract_html_title(raw_html: str, fallback: str) -> str:
     return fallback
 
 
+def _apply_source_minimums(items: list[SignalItem], filters: dict[str, Any]) -> list[SignalItem]:
+    """Enforce optional per-source raw metric thresholds from subscriptions.json['filters']."""
+    min_views_x = int(filters.get("min_views_x") or 0)
+    min_points_hn = int(filters.get("min_points_hn") or 0)
+    min_likes_bsky = int(filters.get("min_likes_bsky") or 0)
+    if min_views_x <= 0 and min_points_hn <= 0 and min_likes_bsky <= 0:
+        return items
+    kept: list[SignalItem] = []
+    for item in items:
+        if item.source == "x" and min_views_x > 0 and "views" in item.metrics:
+            if int(item.metrics.get("views") or 0) < min_views_x:
+                continue
+        elif item.source == "hn" and min_points_hn > 0 and "points" in item.metrics:
+            if int(item.metrics.get("points") or 0) < min_points_hn:
+                continue
+        elif item.source == "bsky" and min_likes_bsky > 0 and "likes" in item.metrics:
+            if int(item.metrics.get("likes") or 0) < min_likes_bsky:
+                continue
+        kept.append(item)
+    return kept
+
+
+_PAID_OPT_IN_PRESETS: frozenset[str] = frozenset(
+    {"ai-pro", "social-pulse", "cn-social", "reddit-focus", "rednote-focus"}
+)
+
+
 class IntelRadarEngine:
     """Unified multi-source intelligence radar engine."""
 
@@ -175,17 +234,26 @@ class IntelRadarEngine:
         config: ConfigManager | None = None,
         fetcher: HttpFetcher | None = None,
         registry: ProviderRegistry | None = None,
+        socq: SocQClient | None = None,
     ) -> None:
         self.config = config if config is not None else ConfigManager()
         self.fetcher = fetcher if fetcher is not None else HttpFetcher()
         self._owns_fetcher = fetcher is None
+        self.socq = (
+            socq
+            if socq is not None
+            else SocQClient(self.config, getattr(self.fetcher, "cache", None))
+        )
+        self._owns_socq = socq is None
         self.registry = (
             registry
             if registry is not None
-            else build_default_registry(self.config, self.fetcher)
+            else build_default_registry(self.config, self.fetcher, socq=self.socq)
         )
 
     async def aclose(self) -> None:
+        if self._owns_socq:
+            await self.socq.aclose()
         if self._owns_fetcher:
             await self.fetcher.aclose()
 
@@ -232,6 +300,11 @@ class IntelRadarEngine:
                 "newsnow_boards": list(cfg.get("newsnow_boards", [])),
                 "reddit_subreddits": list(cfg.get("reddit_subreddits", [])),
                 "x_authors": list(cfg.get("x_authors", [])),
+                "linkedin_profiles": list(cfg.get("linkedin_profiles", [])),
+                "threads_users": list(cfg.get("threads_users", [])),
+                "telegram_channels": list(cfg.get("telegram_channels", [])),
+                "douyin_users": list(cfg.get("douyin_users", [])),
+                "facebook_pages": list(cfg.get("facebook_pages", [])),
             },
         }
         meta = RadarMeta(
@@ -261,10 +334,12 @@ class IntelRadarEngine:
         presets: dict[str, list[str]] = cfg.get("presets", {})
         filters: dict[str, Any] = cfg.get("filters", {})
 
-        if sources is not None and len(sources) > 0:
+        explicit_sources = sources is not None and len(sources) > 0
+        preset_key = (preset or "ai-radar").strip()
+        if explicit_sources:
             specs = [s.strip() for s in sources if isinstance(s, str) and s.strip()]
+            allow_paid = True
         else:
-            preset_key = (preset or "ai-radar").strip()
             if preset_key not in presets:
                 avail = ", ".join(sorted(presets.keys()))
                 raise RadarError(
@@ -272,6 +347,7 @@ class IntelRadarEngine:
                     f"Unknown preset '{preset_key}'. Available presets: {avail}.",
                 )
             specs = [s.strip() for s in presets[preset_key] if isinstance(s, str) and s.strip()]
+            allow_paid = preset_key in _PAID_OPT_IN_PRESETS
 
         if not specs:
             raise RadarError("invalid_argument", "No sources resolved for radar request.")
@@ -292,6 +368,21 @@ class IntelRadarEngine:
                     item_count=0,
                     fetched_at=None,
                     warning=reason,
+                ).to_dict()
+                continue
+            if not allow_paid and provider.is_paid(self.config):
+                statuses[skey] = SourceStatus(
+                    source=provider.name,
+                    ok=False,
+                    enabled=True,
+                    cache_hit=False,
+                    item_count=0,
+                    fetched_at=None,
+                    warning=(
+                        f"Paid SocQ source '{provider.name}' skipped in free preset '{preset_key}'; "
+                        "use preset='ai-pro'/'social-pulse'/'cn-social'/'reddit-focus'/'rednote-focus' "
+                        "or pass sources=[...] explicitly."
+                    ),
                 ).to_dict()
                 continue
 
@@ -352,8 +443,9 @@ class IntelRadarEngine:
                     raw_items.extend(fetch_res.items)
                     source_urls.extend(fetch_res.source_urls)
 
+        filtered = _apply_source_minimums(raw_items, filters)
         filtered = apply_filters(
-            raw_items,
+            filtered,
             mute_keywords=filters.get("mute_keywords", []),
             mute_domains=filters.get("mute_domains", []),
             hours=hours,
@@ -557,11 +649,13 @@ class IntelRadarEngine:
             hours=hours,
             min_signal=min_score,
         )
+        search_cap = max(3, math.ceil(max(1, limit) / len(tasks))) if len(tasks) >= 2 else None
         ranked = dedup_and_rank(
             filtered,
             consensus_boost=18.0,
             cross_source_only=False,
             limit=limit,
+            max_per_source=search_cap,
         )
         meta = _build_meta(
             statuses=statuses,
