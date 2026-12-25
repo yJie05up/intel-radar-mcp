@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 780" width="1200" height="780" role="img" aria-label="Intel Radar v2.3 real sample daily briefing preview (2026-12-25, 0 SocQ credits)">
+  <defs>
+    <style>
+      .frame { fill: #E2E8F0; stroke: #CBD5E1; stroke-width: 1.5; }
+      .chrome { fill: #F1F5F9; stroke: #CBD5E1; stroke-width: 1; }
+      .paper { fill: #FFFFFF; stroke: #E2E8F0; stroke-width: 1; }
+      .card { fill: #F8FAFC; stroke: #E2E8F0; stroke-width: 1; }
+      .card-slow { fill: #F5F3FF; stroke: #DDD6FE; stroke-width: 1; }
+      .card-cons { fill: #F0FDF4; stroke: #BBF7D0; stroke-width: 1; }
+      .card-rel { fill: #F0F9FF; stroke: #BAE6FD; stroke-width: 1; }
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .h1 { fill: #0F172A; font-size: 23px; font-weight: 700; }
+      .h2 { fill: #0F172A; font-size: 14.5px; font-weight: 700; }
+      .item-t { fill: #0F172A; font-size: 12.5px; font-weight: 700; }
+      .body { fill: #334155; font-size: 11.2px; }
+      .muted { fill: #64748B; font-size: 10.5px; }
+      .link { fill: #0284C7; font-size: 10.5px; font-weight: 500; }
+      .pill-g { fill: #DCFCE7; }
+      .pill-g-t { fill: #166534; font-size: 10px; font-weight: 700; }
+      .pill-b { fill: #E0F2FE; }
+      .pill-b-t { fill: #075985; font-size: 10px; font-weight: 700; }
+      .pill-v { fill: #EDE9FE; }
+      .pill-v-t { fill: #5B21B6; font-size: 10px; font-weight: 700; }
+      .pill-a { fill: #FEF3C7; }
+      .pill-a-t { fill: #92400E; font-size: 10px; font-weight: 700; }
+    </style>
+  </defs>
+
+  <!-- Outer window -->
+  <rect class="frame" x="1" y="1" width="1198" height="778" rx="14"/>
+  <!-- Browser bar -->
+  <rect class="chrome" x="1" y="1" width="1198" height="40" rx="14"/>
+  <rect x="1" y="25" width="1198" height="16" fill="#F1F5F9"/>
+  <line x1="1" y1="41" x2="1199" y2="41" stroke="#CBD5E1" stroke-width="1"/>
+  <circle cx="24" cy="21" r="5.5" fill="#F87171"/>
+  <circle cx="42" cy="21" r="5.5" fill="#FBBF24"/>
+  <circle cx="60" cy="21" r="5.5" fill="#34D399"/>
+  <rect x="260" y="9" width="680" height="23" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text class="mono" x="600" y="24" text-anchor="middle" fill="#475569" font-size="11">docs/examples/sample-briefing.md  ·  Preview (real 2026-12-25 0-credit sweep)</text>
+
+  <!-- Paper canvas -->
+  <rect class="paper" x="28" y="56" width="1144" height="702" rx="10"/>
+
+  <!-- Briefing header -->
+  <text class="sans h1" x="58" y="96">每日 AI 与工程简报 · 2026-12-25</text>
+  <rect class="pill-b" x="456" y="76" width="122" height="22" rx="11"/>
+  <text class="mono pill-b-t" x="517" y="90.5" text-anchor="middle">profile: tech-news</text>
+  <rect class="pill-g" x="588" y="76" width="110" height="22" rx="11"/>
+  <text class="sans pill-g-t" x="643" y="90.5" text-anchor="middle">实耗 0 SocQ 积分</text>
+  <rect class="pill-v" x="708" y="76" width="122" height="22" rx="11"/>
+  <text class="sans pill-v-t" x="769" y="90.5" text-anchor="middle">慢读保底 3 / 13 条</text>
+  <rect class="pill-a" x="840" y="76" width="134" height="22" rx="11"/>
+  <text class="sans pill-a-t" x="907" y="90.5" text-anchor="middle">9+5 源全部成功 (0 失败)</text>
+
+  <text class="sans muted" x="58" y="118">窗口：主池 48h / 慢读 168h  ·  作用域：tech-news（示例未写入 .state/）  ·  所有标题、版本号与链接均来自 2026-12-25 真实免费拉取结果</text>
+  <line x1="58" y1="132" x2="1142" y2="132" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Left column -->
+  <!-- Section 1: Cross-source consensus -->
+  <text class="sans h2" x="58" y="160">1. 跨源共识头条（2 条）</text>
+
+  <rect class="card-cons" x="58" y="172" width="526" height="104" rx="8"/>
+  <rect class="pill-g" x="74" y="185" width="94" height="18" rx="9"/>
+  <text class="mono pill-g-t" x="121" y="197.5" text-anchor="middle">consensus = 2</text>
+  <text class="sans muted" x="176" y="198">hn + lobsters  ·  首次出现 · 待深核</text>
+  <text class="sans item-t" x="74" y="220">上游 anacron 自 2025 年 12 月起存在后门</text>
+  <text class="sans body" x="74" y="239">oss-security 披露上游后门；直抓 Openwall 仅命中导航栏，不臆测细节。</text>
+  <text class="sans link" x="74" y="260">原文（Openwall）  ·  讨论（Lobste.rs）  ·  延伸（codon.org.uk）</text>
+
+  <rect class="card-cons" x="58" y="286" width="526" height="104" rx="8"/>
+  <rect class="pill-g" x="74" y="299" width="94" height="18" rx="9"/>
+  <text class="mono pill-g-t" x="121" y="311.5" text-anchor="middle">consensus = 2</text>
+  <text class="sans muted" x="176" y="312">hn + lobsters  ·  已精读正文（Arjun Bajaj）</text>
+  <text class="sans item-t" x="74" y="334">Roc v0.1 与 sans-io 编程模型</text>
+  <text class="sans body" x="74" y="353">编译器强制副作用以 ! 结尾并经宿主 platform 注入，零隐式 IO，契合 DST。</text>
+  <text class="sans link" x="74" y="374">原文（arjunbajaj.com）  ·  讨论（Hacker News）</text>
+
+  <!-- Section 2: Models & Research -->
+  <text class="sans h2" x="58" y="420">2. 模型与研究进展（3 条 · hf:papers）</text>
+  <rect class="card" x="58" y="432" width="526" height="114" rx="8"/>
+  <text class="sans item-t" x="74" y="454">• ReSink: Why Retaining Recurrent State Breaks Attention Sinks</text>
+  <text class="sans body" x="84" y="470">混合线性循环 + Softmax 注意力模型中，保留循环状态如何破坏注意力下沉。</text>
+  <text class="sans item-t" x="74" y="492">• Multivac-RSI: General Recursive Self-Improvement Loop &amp; Gate</text>
+  <text class="sans body" x="84" y="508">面向通用递归自我改进的统一循环与门控平台（hf 2026-12-23）。</text>
+  <text class="sans item-t" x="74" y="530">• RSI-Galaxy: Evolve, Scale and Internalize Harness for Agents</text>
+
+  <!-- Section 3: Engineering & GitHub Releases -->
+  <text class="sans h2" x="58" y="576">3. 工程实践与 GitHub 发布（3 条）</text>
+  <rect class="card-rel" x="58" y="588" width="526" height="116" rx="8"/>
+  <rect class="pill-b" x="74" y="601" width="102" height="18" rx="9"/>
+  <text class="mono pill-b-t" x="125" y="613.5" text-anchor="middle">github:releases</text>
+  <text class="sans item-t" x="184" y="615">ollama/ollama v0.40.26（已读 Release Notes）</text>
+  <text class="sans body" x="74" y="635">Muse Glimmer 工具调用更稳；MLX 保留 Prompt Cache；修复空参数报错。</text>
+  <line x1="74" y1="646" x2="568" y2="646" stroke="#BAE6FD" stroke-width="1"/>
+  <text class="sans item-t" x="74" y="667">• vllm-project/vllm v0.36.0 — 镜像同步至 HF 容器仓库（含 RC2 视觉修复）</text>
+  <text class="sans item-t" x="74" y="689">• NVIDIA/NOCA（Trending）— 面向隔离机的桌面/浏览器/终端 Agent CLI</text>
+
+  <!-- Right column -->
+  <!-- Section 4: Slow-read floor -->
+  <text class="sans h2" x="612" y="160">4. 慢读保底（3 条 · 强制保留席位）</text>
+
+  <rect class="card-slow" x="612" y="172" width="530" height="112" rx="8"/>
+  <rect class="pill-v" x="628" y="185" width="76" height="18" rx="9"/>
+  <text class="mono pill-v-t" x="666" y="197.5" text-anchor="middle">substack</text>
+  <text class="sans muted" x="712" y="198">Sebastian Raschka, PhD  ·  已精读</text>
+  <text class="sans item-t" x="628" y="220">Is It Still Worth Learning to Code in the Age of AI?</text>
+  <text class="sans body" x="628" y="239">即使每天使用编码 Agent，亲手读懂代码仍不可替代：几行 Attention Sink</text>
+  <text class="sans body" x="628" y="254">实现往往比整页文字与架构图更清晰。</text>
+  <text class="sans link" x="628" y="272">原文（Substack）  ·  延伸笔记（sebastianraschka.com）</text>
+
+  <rect class="card-slow" x="612" y="294" width="530" height="112" rx="8"/>
+  <rect class="pill-v" x="628" y="307" width="84" height="18" rx="9"/>
+  <text class="mono pill-v-t" x="670" y="319.5" text-anchor="middle">x:articles</text>
+  <text class="sans muted" x="720" y="320">Elad Gil  ·  TN 站内阅读 3103（截断如实标注）</text>
+  <text class="sans item-t" x="628" y="342">AI 10X acceleration in 2027</text>
+  <text class="sans body" x="628" y="361">能力指数增长 vs 传播部署线性推进，拉出 Understanding Gap 与</text>
+  <text class="sans body" x="628" y="376">Deployment Gap；当前实验室收入在 3–5 年维度仍处早期。</text>
+  <text class="sans link" x="628" y="394">原文（X）  ·  展开页（Thread Navigator）</text>
+
+  <rect class="card-slow" x="612" y="416" width="530" height="112" rx="8"/>
+  <rect class="pill-v" x="628" y="429" width="86" height="18" rx="9"/>
+  <text class="mono pill-v-t" x="671" y="441.5" text-anchor="middle">custom_rss</text>
+  <text class="sans muted" x="722" y="442">Simon Willison 摘录 Boris Cherny</text>
+  <text class="sans item-t" x="628" y="464">We are entering the software singularity</text>
+  <text class="sans body" x="628" y="483">Anthropic 合并代码中 Claude 占比从个位数升至 &gt;80% 再到接近 100%；</text>
+  <text class="sans body" x="628" y="498">团队已放弃半年期路线图，改为打磨决定下一步的迭代流程。</text>
+  <text class="sans link" x="628" y="516">摘录（simonwillison.net）  ·  原文（borischerny.com）</text>
+
+  <!-- Section 5: Community debate -->
+  <text class="sans h2" x="612" y="558">5. 社区争议与实践观察（2 条）</text>
+  <rect class="card" x="612" y="570" width="530" height="134" rx="8"/>
+  <text class="sans item-t" x="628" y="593">• 黄仁勋称英伟达将成为前沿 AI 模型公司（HN 1186 分 · 20 条热评）</text>
+  <text class="sans body" x="638" y="611">支持者看好用开放权重对冲监管与垄断指控；反对者担忧重蹈 MIPS</text>
+  <text class="sans body" x="638" y="627">自做工作站、逼走核心芯片客户的覆辙。</text>
+  <text class="sans link" x="638" y="644">报道（vectorwire.ai）  ·  HN 讨论（#51036170）</text>
+  <line x1="628" y1="656" x2="1126" y2="656" stroke="#E2E8F0" stroke-width="1"/>
+  <text class="sans item-t" x="628" y="676">• 荷兰法院叫停 Meta 智能眼镜在荷销售 / X 全员开放长文发布</text>
+  <text class="sans muted" x="638" y="693">Reuters (HN #51036098)  ·  Digital Trends (Techmeme 261225)</text>
+
+  <!-- Footer bar -->
+  <line x1="58" y1="720" x2="1142" y2="720" stroke="#E2E8F0" stroke-width="1"/>
+  <text class="mono muted" x="58" y="741">intel-radar-mcp v2.3.0  ·  Zero built-in LLM  ·  Next: history save --profile tech-news --mark-seen  |  export --format html  |  push --dry-run</text>
+  <text class="sans muted" x="1142" y="741" text-anchor="end">Vector card faithful to docs/examples/sample-briefing.md</text>
+</svg>

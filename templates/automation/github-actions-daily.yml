@@ -1,0 +1,116 @@
+name: Intel Radar Daily Briefing
+
+on:
+  schedule:
+    # 00:30 UTC == 08:30 CST (Asia/Shanghai)
+    - cron: "30 0 * * *"
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: "Subscription preset to run"
+        required: false
+        default: "ai-radar"
+      export_format:
+        description: "Export format (md, html, json)"
+        required: false
+        default: "html"
+      push_target:
+        description: "Optional push target (feishu, dingtalk, slack, email)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  daily-radar:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      PRESET: ${{ inputs.preset || 'ai-radar' }}
+      EXPORT_FMT: ${{ inputs.export_format || 'html' }}
+      PUSH_TARGET: ${{ inputs.push_target || '' }}
+      INTEL_RADAR_STATE_DIR: ${{ github.workspace }}/.state
+      FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+      FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+      DINGTALK_WEBHOOK_URL: ${{ secrets.DINGTALK_WEBHOOK_URL }}
+      DINGTALK_WEBHOOK_SECRET: ${{ secrets.DINGTALK_WEBHOOK_SECRET }}
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+      SMTP_HOST: ${{ secrets.SMTP_HOST }}
+      SMTP_PORT: ${{ secrets.SMTP_PORT }}
+      SMTP_USER: ${{ secrets.SMTP_USER }}
+      SMTP_PASS: ${{ secrets.SMTP_PASS }}
+      SMTP_FROM: ${{ secrets.SMTP_FROM }}
+      SMTP_TO: ${{ secrets.SMTP_TO }}
+      YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+      SOCQ_API_KEY: ${{ secrets.SOCQ_API_KEY }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore seen/history state cache
+        uses: actions/cache@v4
+        with:
+          path: .state
+          key: intel-radar-state-${{ github.run_id }}
+          restore-keys: |
+            intel-radar-state-
+
+      - name: Install intel-radar-mcp
+        run: pip install --upgrade pip && pip install .
+
+      - name: Run radar and render briefing
+        run: |
+          mkdir -p digests
+          DATE_STR="$(date -u +%Y-%m-%d)"
+          intel-radar-cli radar \
+            --preset "$PRESET" \
+            --hours 48 \
+            --exclude-seen \
+            --seen-scope daily \
+            --mark-seen > "digests/radar-${DATE_STR}.json"
+          python - "digests/radar-${DATE_STR}.json" "digests/briefing-${DATE_STR}.md" "digests/briefing-${DATE_STR}.${EXPORT_FMT}" "$DATE_STR" "$EXPORT_FMT" <<'PY'
+          import json, pathlib, sys
+          from intel_radar_mcp.delivery import export_briefing, render_radar_markdown
+          json_path, md_path, export_path, date_str, fmt = sys.argv[1:6]
+          envelope = json.loads(pathlib.Path(json_path).read_text(encoding="utf-8-sig"))
+          title = f"Intel Radar Daily Briefing ({date_str})"
+          md = render_radar_markdown(envelope.get("data") or [], title=title, date_str=date_str)
+          pathlib.Path(md_path).write_text(md, encoding="utf-8")
+          pathlib.Path(export_path).write_text(
+              export_briefing(md, fmt=fmt, title=title, meta=envelope.get("meta") or {}),
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Push briefing (when target and secret are configured)
+        run: |
+          DATE_STR="$(date -u +%Y-%m-%d)"
+          MD_FILE="digests/briefing-${DATE_STR}.md"
+          if [ -n "$PUSH_TARGET" ]; then
+            intel-radar-cli push --target "$PUSH_TARGET" --file "$MD_FILE" --title "Intel Radar Daily Briefing (${DATE_STR})"
+          elif [ -n "${FEISHU_WEBHOOK_URL:-}" ]; then
+            intel-radar-cli push --target feishu --file "$MD_FILE" --title "Intel Radar Daily Briefing (${DATE_STR})"
+          elif [ -n "${DINGTALK_WEBHOOK_URL:-}" ]; then
+            intel-radar-cli push --target dingtalk --file "$MD_FILE" --title "Intel Radar Daily Briefing (${DATE_STR})"
+          elif [ -n "${SLACK_WEBHOOK_URL:-}" ]; then
+            intel-radar-cli push --target slack --file "$MD_FILE" --title "Intel Radar Daily Briefing (${DATE_STR})"
+          elif [ -n "${SMTP_HOST:-}" ]; then
+            intel-radar-cli push --target email --file "$MD_FILE" --title "Intel Radar Daily Briefing (${DATE_STR})"
+          else
+            echo "No push webhook/SMTP configured; skipping push."
+          fi
+
+      - name: Upload briefing artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: intel-radar-briefing-${{ github.run_id }}
+          path: digests/
+          retention-days: 14

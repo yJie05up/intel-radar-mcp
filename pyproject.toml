@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "intel-radar-mcp"
-version = "2.2.0"
+version = "2.3.0"
 description = "Unified cross-platform intelligence radar MCP server and CLI aggregating 31 social, tech, research, editorial, video, and Chinese-pulse sources."
 readme = "README.md"
 license = { file = "LICENSE" }

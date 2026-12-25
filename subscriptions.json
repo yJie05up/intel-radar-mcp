@@ -72,6 +72,13 @@
     "x-focus": [
       "x"
     ],
+    "vertical-watch": [
+      "github:releases",
+      "custom_rss",
+      "substack",
+      "youtube",
+      "hf:papers"
+    ],
     "all": [
       "x",
       "bsky",
@@ -203,6 +210,15 @@
   "facebook_pages": [
     "https://www.facebook.com/Meta"
   ],
+  "github_repos": [
+    "modelcontextprotocol/python-sdk",
+    "vllm-project/vllm",
+    "ollama/ollama"
+  ],
+  "github_users": [
+    "karpathy",
+    "simonw"
+  ],
   "filters": {
     "mute_keywords": [],
     "mute_domains": [],
@@ -215,5 +231,12 @@
     "feed_ttl_sec": 7200,
     "search_ttl_sec": 3600,
     "detail_ttl_sec": 86400
+  },
+  "state": {
+    "seen_ttl_days": 30,
+    "history_default_days": 30
+  },
+  "reader": {
+    "fallback": "none"
   }
 }

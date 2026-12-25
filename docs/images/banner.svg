@@ -87,7 +87,7 @@
       <!-- Eyebrow pill -->
       <rect x="0" y="-42" width="232" height="26" rx="13" fill="#132A3E" stroke="#38BDF8" stroke-opacity="0.4" stroke-width="1"/>
       <circle cx="16" cy="-29" r="3.5" fill="#34D399"/>
-      <text x="29" y="-24" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" letter-spacing="0.4">LOCAL STDIO MCP · v2.2.0</text>
+      <text x="29" y="-24" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" letter-spacing="0.4">LOCAL STDIO MCP · v2.3.0</text>
 
       <!-- Main title -->
       <text x="0" y="42" fill="url(#title-grad)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="60" font-weight="800" letter-spacing="-1.2">intel-radar-mcp</text>

@@ -14,11 +14,13 @@ from .models import (
     SourceStatus,
 )
 from .socq_client import SocQClient
+from .state import BriefingArchive, SeenLedger
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 __all__ = [
     "__version__",
+    "BriefingArchive",
     "ConfigManager",
     "DiskCache",
     "HttpFetcher",
@@ -26,6 +28,7 @@ __all__ = [
     "KNOWN_X_TOPICS",
     "RadarError",
     "RadarMeta",
+    "SeenLedger",
     "SignalDetail",
     "SignalItem",
     "SocQClient",

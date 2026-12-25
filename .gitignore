@@ -1,5 +1,6 @@
 # Cache and runtime artifacts
 .cache/
+.state/
 __pycache__/
 *.py[cod]
 *$py.class
