@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -72,7 +73,9 @@ _STRIP_TAGS: frozenset[str] = frozenset(
 _NOISE_ATTR_RE = re.compile(
     r"(?:^|[-_\s])"
     r"(?:ad|ads|advert|advertisement|sponsor|sponsored|cookie|consent|"
-    r"newsletter-signup|share-buttons|social-share|sidebar|promo)"
+    r"newsletter-signup|share-buttons|social-share|sidebar|promo|"
+    r"breadcrumbs?|related-posts|comments|comment-list|author-bio|"
+    r"paywall|toc|table-of-contents)"
     r"(?:[-_\s]|$)",
     re.IGNORECASE,
 )
@@ -81,6 +84,17 @@ _LANG_CLASS_RE = re.compile(r"(?:language|lang)-([a-zA-Z0-9_+-]+)")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 _WS_RE = re.compile(r"[ \t\r\f\v]+")
 _HTML_TAG_HINT_RE = re.compile(r"<[a-zA-Z][^>]*>")
+_PUNCT_RE = re.compile(r"[,.!?;:，。！？；：、]")
+_JSONLD_ARTICLE_TYPES: frozenset[str] = frozenset({"article", "blogposting", "newsarticle"})
+_JSONLD_TYPES: frozenset[str] = _JSONLD_ARTICLE_TYPES | frozenset({"webpage"})
+_PROTECTED_NOISE_TAGS: frozenset[str] = frozenset({"html", "body", "main", "article"})
+_CONTENT_CONTAINER_XPATHS: tuple[str, ...] = (
+    ".//*[contains(concat(' ', normalize-space(@class), ' '), ' markdown-body ')]",
+    ".//*[contains(concat(' ', normalize-space(@class), ' '), ' post-content ')]",
+    ".//*[contains(concat(' ', normalize-space(@class), ' '), ' entry-content ')]",
+    ".//*[contains(concat(' ', normalize-space(@class), ' '), ' article-content ')]",
+    ".//*[@id='readme']",
+)
 
 
 def normalize_signal_score(raw_value: float, scale: float) -> float:
@@ -540,10 +554,17 @@ def _strip_noise_elements(root: Any) -> None:
         if role in ("navigation", "banner", "contentinfo", "complementary"):
             to_remove.append(el)
             continue
-        cls_id = f"{el.get('class') or ''} {el.get('id') or ''}".strip()
-        if cls_id and _NOISE_ATTR_RE.search(cls_id):
-            if low_tag not in ("html", "body", "main", "article"):
+        if low_tag not in _PROTECTED_NOISE_TAGS:
+            if el.get("hidden") is not None:
                 to_remove.append(el)
+                continue
+            if (el.get("aria-hidden") or "").strip().lower() == "true":
+                to_remove.append(el)
+                continue
+            cls_id = f"{el.get('class') or ''} {el.get('id') or ''}".strip()
+            if cls_id and _NOISE_ATTR_RE.search(cls_id):
+                to_remove.append(el)
+                continue
     # Remove bottom-up / guarding detached descendants
     removed_set: set[Any] = set()
     for el in reversed(to_remove):
@@ -689,6 +710,232 @@ def _render_md(node: Any, base_url: str, media_urls: list[str], seen_media: set[
     return inner
 
 
+def _iter_jsonld_nodes(obj: Any) -> list[dict[str, Any]]:
+    nodes: list[dict[str, Any]] = []
+    if isinstance(obj, list):
+        for item in obj:
+            nodes.extend(_iter_jsonld_nodes(item))
+    elif isinstance(obj, dict):
+        nodes.append(obj)
+        graph = obj.get("@graph")
+        if isinstance(graph, list):
+            nodes.extend(_iter_jsonld_nodes(graph))
+        main_entity = obj.get("mainEntity")
+        if isinstance(main_entity, (dict, list)):
+            nodes.extend(_iter_jsonld_nodes(main_entity))
+    return nodes
+
+
+def _jsonld_type_priority(node: dict[str, Any]) -> int:
+    raw_type = node.get("@type")
+    candidates: list[str] = []
+    if isinstance(raw_type, str):
+        candidates.append(raw_type)
+    elif isinstance(raw_type, list):
+        candidates.extend(str(t) for t in raw_type if isinstance(t, str))
+    best = 0
+    for item in candidates:
+        low = item.strip().rsplit("/", 1)[-1].lower()
+        if low in _JSONLD_ARTICLE_TYPES:
+            return 2
+        if low in _JSONLD_TYPES:
+            best = max(best, 1)
+    return best
+
+
+def _extract_jsonld_author(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        name = value.get("name")
+        return name.strip() if isinstance(name, str) else ""
+    if isinstance(value, list):
+        parts = [p for p in (_extract_jsonld_author(v) for v in value) if p]
+        return ", ".join(parts)
+    return ""
+
+
+def _extract_jsonld_url(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        for key in ("@id", "url"):
+            raw = value.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    return ""
+
+
+def _extract_metadata_from_doc(doc: Any) -> dict[str, str]:
+    meta: dict[str, str] = {
+        "title": "",
+        "author": "",
+        "published_at": "",
+        "canonical_url": "",
+        "article_body": "",
+    }
+    field_priority: dict[str, int] = {k: 0 for k in meta}
+
+    for script in doc.xpath(".//script[@type]"):
+        stype = (script.get("type") or "").lower()
+        if "ld+json" not in stype:
+            continue
+        raw_json = (script.text or "").strip()
+        if not raw_json:
+            continue
+        try:
+            payload = json.loads(raw_json)
+        except (ValueError, TypeError):
+            continue
+        for node in _iter_jsonld_nodes(payload):
+            priority = _jsonld_type_priority(node)
+            if priority == 0:
+                continue
+            if priority > field_priority["title"]:
+                for key in ("headline", "name"):
+                    val = node.get(key)
+                    if isinstance(val, str) and val.strip():
+                        meta["title"] = val.strip()
+                        field_priority["title"] = priority
+                        break
+            if priority > field_priority["author"]:
+                author = _extract_jsonld_author(node.get("author"))
+                if author:
+                    meta["author"] = author
+                    field_priority["author"] = priority
+            if priority > field_priority["published_at"]:
+                for key in ("datePublished", "dateCreated", "dateModified"):
+                    val = node.get(key)
+                    if isinstance(val, str) and val.strip():
+                        meta["published_at"] = val.strip()
+                        field_priority["published_at"] = priority
+                        break
+            if priority > field_priority["canonical_url"]:
+                for key in ("url", "mainEntityOfPage"):
+                    val = _extract_jsonld_url(node.get(key))
+                    if val:
+                        meta["canonical_url"] = val
+                        field_priority["canonical_url"] = priority
+                        break
+            raw_body = node.get("articleBody")
+            if isinstance(raw_body, str) and raw_body.strip():
+                cleaned_body = raw_body.strip()
+                if priority > field_priority["article_body"] or (
+                    priority == field_priority["article_body"]
+                    and len(cleaned_body) > len(meta["article_body"])
+                ):
+                    meta["article_body"] = cleaned_body
+                    field_priority["article_body"] = priority
+
+    meta_tags: dict[str, str] = {}
+    for el in doc.xpath(".//meta[@content]"):
+        content = (el.get("content") or "").strip()
+        if not content:
+            continue
+        for attr in ("property", "name", "itemprop"):
+            key = (el.get(attr) or "").strip().lower()
+            if key and key not in meta_tags:
+                meta_tags[key] = content
+
+    canonical_href = ""
+    for el in doc.xpath(".//link[@rel and @href]"):
+        rels = (el.get("rel") or "").lower().split()
+        if "canonical" in rels:
+            href = (el.get("href") or "").strip()
+            if href:
+                canonical_href = href
+                break
+    if canonical_href:
+        meta["canonical_url"] = canonical_href
+    elif not meta["canonical_url"]:
+        meta["canonical_url"] = meta_tags.get("og:url", "")
+
+    if not meta["title"]:
+        meta["title"] = meta_tags.get("og:title") or meta_tags.get("twitter:title") or ""
+    if not meta["title"]:
+        title_els = doc.xpath(".//title")
+        if title_els:
+            title_text = _WS_RE.sub(" ", title_els[0].text_content() or "").strip()
+            if title_text:
+                meta["title"] = title_text
+
+    if not meta["author"]:
+        for key in ("author", "article:author", "twitter:creator"):
+            if meta_tags.get(key):
+                meta["author"] = meta_tags[key]
+                break
+
+    if not meta["published_at"]:
+        for key in (
+            "article:published_time",
+            "og:published_time",
+            "publish_date",
+            "date",
+            "dc.date",
+            "pubdate",
+            "sailthru.date",
+        ):
+            if meta_tags.get(key):
+                meta["published_at"] = meta_tags[key]
+                break
+
+    if not meta["published_at"]:
+        for el in doc.xpath(".//time[@datetime]"):
+            dt = (el.get("datetime") or "").strip()
+            if dt:
+                meta["published_at"] = dt
+                break
+
+    return meta
+
+
+def extract_html_metadata(raw_html: str) -> dict[str, str]:
+    """Extract structured article metadata from JSON-LD, meta tags, canonical link, time, and title."""
+    empty = {
+        "title": "",
+        "author": "",
+        "published_at": "",
+        "canonical_url": "",
+        "article_body": "",
+    }
+    if not raw_html or not raw_html.strip():
+        return empty
+    try:
+        parser = lxml_html.HTMLParser(encoding="utf-8")
+        doc = lxml_html.fromstring(raw_html.encode("utf-8", errors="replace"), parser=parser)
+    except Exception:
+        return empty
+    return _extract_metadata_from_doc(doc)
+
+
+def _select_readability_candidate(doc: Any) -> Any:
+    bodies = doc.xpath(".//body")
+    search_root = bodies[0] if bodies else doc
+    best_el: Any = None
+    best_score = float("-inf")
+    for el in search_root.iter():
+        tag = el.tag
+        if not isinstance(tag, str) or tag.lower() not in ("div", "section"):
+            continue
+        text = _WS_RE.sub(" ", el.text_content() or "").strip()
+        text_len = len(text)
+        if text_len < 160:
+            continue
+        link_text_len = sum(
+            len(_WS_RE.sub(" ", a.text_content() or "").strip())
+            for a in el.xpath(".//a")
+        )
+        link_density = link_text_len / max(1, text_len)
+        punct_count = len(_PUNCT_RE.findall(text))
+        score = (text_len - link_text_len * 0.8 + punct_count * 12) * max(
+            0.1, 1.0 - link_density
+        )
+        if score >= best_score:
+            best_score = score
+            best_el = el
+    return best_el if best_el is not None else search_root
+
+
 def html_to_markdown(
     raw_html: str,
     *,
@@ -707,16 +954,32 @@ def html_to_markdown(
         md, truncated = truncate_markdown(plain, max_chars)
         return (md, [], truncated)
 
+    metadata = _extract_metadata_from_doc(doc)
+
     low_raw = raw_html.lower()
     root = doc
     if "<html" in low_raw or "<body" in low_raw:
+        matched = False
         for xpath in (".//article", ".//main", ".//*[@role='main']"):
             matches = doc.xpath(xpath)
             if matches:
                 best = max(matches, key=lambda n: len((n.text_content() or "").strip()))
                 if len((best.text_content() or "").strip()) >= 80:
                     root = best
+                    matched = True
                     break
+        if not matched:
+            for xpath in _CONTENT_CONTAINER_XPATHS:
+                matches = doc.xpath(xpath)
+                if matches:
+                    best = max(matches, key=lambda n: len((n.text_content() or "").strip()))
+                    if len((best.text_content() or "").strip()) >= 80:
+                        root = best
+                        matched = True
+                        break
+        if not matched:
+            _strip_noise_elements(doc)
+            root = _select_readability_candidate(doc)
 
     _strip_noise_elements(root)
 
@@ -726,8 +989,105 @@ def html_to_markdown(
     cleaned_lines = [line.rstrip() for line in rendered.splitlines()]
     md = "\n".join(cleaned_lines)
     md = _MULTI_NEWLINE_RE.sub("\n\n", md).strip()
+
+    article_body = metadata.get("article_body", "").strip()
+    if len(md) < 200 and article_body and len(article_body) > len(md):
+        normalized_body = article_body.replace("\r\n", "\n").replace("\r", "\n")
+        md = _MULTI_NEWLINE_RE.sub("\n\n", normalized_body).strip()
+
     md, truncated = truncate_markdown(md, max_chars)
     return (md, media_urls, truncated)
+
+
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_NUMERIC_HOST_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|\d+)$", re.IGNORECASE)
+
+
+def is_safe_public_url(url: str) -> tuple[bool, str | None]:
+    """Validate that a URL uses http/https, has no userinfo, and does not target local/private hosts."""
+    if not isinstance(url, str):
+        return (False, "URL must be a string")
+    raw = url.strip()
+    if not raw:
+        return (False, "URL must not be empty")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return (False, "URL contains control characters")
+    try:
+        parts = urlsplit(raw)
+        _ = parts.port
+    except ValueError as exc:
+        return (False, f"Invalid URL: {exc}")
+
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return (False, f"Disallowed URL scheme {scheme!r}")
+    if parts.username is not None or parts.password is not None:
+        return (False, "URL must not contain embedded credentials")
+
+    hostname = parts.hostname
+    if not hostname:
+        return (False, "URL hostname is missing")
+    host = hostname.strip().lower().rstrip(".")
+    if not host:
+        return (False, "URL hostname is missing")
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        return (False, f"Disallowed local/internal host {host!r}")
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        labels = [lbl for lbl in host.split(".") if lbl]
+        if labels and all(_NUMERIC_HOST_LABEL_RE.fullmatch(lbl) for lbl in labels):
+            return (False, f"Disallowed non-canonical IPv4 host {host!r}")
+        return (True, None)
+
+    candidates = [ip]
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        candidates.append(ip.ipv4_mapped)
+    for addr in candidates:
+        if (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+            or addr.is_unspecified
+            or (isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NETWORK)
+        ):
+            return (False, f"Disallowed non-public IP address {host!r}")
+    return (True, None)
+
+
+async def fetch_reader_fallback(
+    fetcher: HttpFetcher,
+    url: str,
+    *,
+    mode: str,
+    ttl_sec: int = 3600,
+    force_refresh: bool = False,
+    max_chars: int = 24000,
+) -> tuple[str, bool, float, str] | None:
+    """Opt-in Jina Reader fallback (r.jina.ai) gated by mode=='jina' and SSRF validation."""
+    if (mode or "").strip().lower() != "jina":
+        return None
+    safe, reason = is_safe_public_url(url)
+    if not safe:
+        raise RadarError(
+            "invalid_argument",
+            f"Reader fallback refused unsafe URL: {reason}",
+            source="reader_fallback",
+            url=_sanitize_cache_url(url) if isinstance(url, str) else None,
+        )
+    text, hit, fetched_at = await fetcher.fetch_text(
+        f"https://r.jina.ai/{url.strip()}",
+        ttl_sec=ttl_sec,
+        force_refresh=force_refresh,
+        headers={"Accept": "text/markdown"},
+        source="reader_fallback",
+        check_cf=False,
+    )
+    md, _ = truncate_markdown(text, max_chars)
+    return (md, hit, fetched_at, "Extracted via opt-in Jina Reader fallback (r.jina.ai)")
 
 
 def _local_tag(tag: str) -> str:
@@ -1018,8 +1378,11 @@ __all__ = [
     "DiskCache",
     "DomainRateLimiter",
     "HttpFetcher",
+    "extract_html_metadata",
+    "fetch_reader_fallback",
     "html_to_markdown",
     "is_exact_host",
+    "is_safe_public_url",
     "normalize_signal_score",
     "parse_rss_or_atom",
     "truncate_markdown",

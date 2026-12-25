@@ -19,7 +19,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from intel_radar_mcp import cli, server
+from intel_radar_mcp import cli, server, wizard
 from intel_radar_mcp.config import ConfigManager, DEFAULT_SUBSCRIPTIONS
 from intel_radar_mcp.dedup import canonicalize_url
 from intel_radar_mcp.engine import IntelRadarEngine, build_default_registry
@@ -339,6 +339,18 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ctx_red.exception.code, "disabled", msg=red_url)
             self.assertEqual(fetcher.calls, [])
 
+            # SSRF guard on direct generic URL fetch
+            for unsafe_url in (
+                "http://127.0.0.1/secret",
+                "http://100.100.100.200/latest/meta-data/",
+                "http://0x7f000001/admin",
+            ):
+                with self.assertRaises(RadarError) as ctx_ssrf:
+                    await engine.read_signal(unsafe_url)
+                self.assertEqual(ctx_ssrf.exception.code, "invalid_argument", msg=unsafe_url)
+                self.assertEqual(ctx_ssrf.exception.source, "generic", msg=unsafe_url)
+            self.assertEqual(fetcher.calls, [])
+
             # Generic public HTML fallback
             d_gen, _ = await engine.read_signal("https://example.com/essay")
             self.assertEqual(d_gen.source, "generic")
@@ -348,6 +360,88 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RadarError) as ctx_bad:
                 await engine.read_signal("not-a-valid-url")
             self.assertEqual(ctx_bad.exception.code, "invalid_argument")
+
+    async def test_generic_read_signal_metadata_and_opt_in_reader_fallback(self) -> None:
+        rich_html = (
+            "<html><head>"
+            '<script type="application/ld+json">'
+            '{"@context":"https://schema.org","@type":"Article",'
+            '"headline":"Structured Headline","author":{"name":"Ada Lovelace"},'
+            '"datePublished":"2026-12-20T09:00:00Z"}'
+            "</script>"
+            "<title>Fallback Title</title>"
+            "</head><body><main><p>"
+            + ("Long readable paragraph content for direct extraction. " * 6)
+            + "</p></main></body></html>"
+        )
+        short_html = "<html><head><title>SPA Shell</title></head><body><div id='app'>Loading...</div></body></html>"
+
+        class _FallbackStubFetcher:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+                self.cache: DiskCache | None = None
+
+            async def fetch_text(
+                self,
+                url: str,
+                *,
+                ttl_sec: int,
+                force_refresh: bool = False,
+                headers: dict[str, str] | None = None,
+                source: str | None = None,
+                check_cf: bool = False,
+            ) -> tuple[str, bool, float]:
+                del ttl_sec, force_refresh, headers, check_cf
+                self.calls.append(url)
+                if url == "https://example.com/rich":
+                    return (rich_html, False, 1700000001.0)
+                if url == "https://example.com/blocked":
+                    raise RadarError("blocked", "403 forbidden", source=source, status_code=403, url=url)
+                if url == "https://example.com/spa":
+                    return (short_html, False, 1700000002.0)
+                if url == "https://r.jina.ai/https://example.com/blocked":
+                    return ("# Unblocked Article\n\nExtracted via Jina.", False, 1700000003.0)
+                if url == "https://r.jina.ai/https://example.com/spa":
+                    return ("# SPA Article\n\n" + ("Rendered prose from fallback. " * 10), False, 1700000004.0)
+                raise RadarError("not_found", f"No stub for {url}", source=source, status_code=404, url=url)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "subscriptions.json"
+            cfg_path.write_text("{}", encoding="utf-8")
+            cfg = ConfigManager(cfg_path)
+            fetcher = _FallbackStubFetcher()
+            engine = IntelRadarEngine(
+                config=cfg,
+                fetcher=fetcher,  # type: ignore[arg-type]
+                registry=ProviderRegistry(),
+                state_dir=Path(tmp) / "state",
+            )
+
+            # Metadata extraction from JSON-LD
+            detail_rich, _ = await engine.read_signal("https://example.com/rich")
+            self.assertEqual(detail_rich.title, "Structured Headline")
+            self.assertEqual(detail_rich.author, "Ada Lovelace")
+            self.assertEqual(detail_rich.published_at, "2026-12-20T09:00:00Z")
+            self.assertIsNone(detail_rich.warning)
+
+            # Default mode ('none') does NOT call r.jina.ai
+            with patch.dict(os.environ, {"INTEL_RADAR_READER_FALLBACK": ""}, clear=False):
+                with self.assertRaises(RadarError) as blocked_err:
+                    await engine.read_signal("https://example.com/blocked")
+                self.assertEqual(blocked_err.exception.code, "blocked")
+                self.assertFalse(any("r.jina.ai" in u for u in fetcher.calls))
+
+            # Opt-in INTEL_RADAR_READER_FALLBACK=jina recovers blocked + short SPA
+            with patch.dict(os.environ, {"INTEL_RADAR_READER_FALLBACK": "jina"}, clear=False):
+                detail_blk, meta_blk = await engine.read_signal("https://example.com/blocked")
+                self.assertIn("Unblocked Article", detail_blk.markdown)
+                self.assertIn("r.jina.ai", detail_blk.warning or "")
+                self.assertIn("r.jina.ai", meta_blk.warning or "")
+
+                detail_spa, meta_spa = await engine.read_signal("https://example.com/spa")
+                self.assertIn("SPA Article", detail_spa.markdown)
+                self.assertIn("r.jina.ai", detail_spa.warning or "")
+                self.assertIn("r.jina.ai", meta_spa.warning or "")
 
 
 class ServerAndCliTest(unittest.IsolatedAsyncioTestCase):
@@ -428,13 +522,122 @@ class ServerAndCliTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rc_err, 1)
         self.assertFalse(json.loads(buf_err.getvalue())["ok"])
 
+    def test_cli_v23_subcommands_parser_and_dispatch(self) -> None:
+        parser = cli.build_parser()
+
+        radar_args = parser.parse_args(
+            ["radar", "--exclude-seen", "--seen-scope", "tech-news", "--mark-seen"]
+        )
+        self.assertTrue(radar_args.exclude_seen)
+        self.assertEqual(radar_args.seen_scope, "tech-news")
+        self.assertTrue(radar_args.mark_seen)
+
+        feed_args = parser.parse_args(
+            ["feed", "hn", "--exclude-seen", "--seen-scope", "daily", "--mark-seen"]
+        )
+        self.assertTrue(feed_args.exclude_seen)
+        self.assertEqual(feed_args.seen_scope, "daily")
+        self.assertTrue(feed_args.mark_seen)
+
+        self.assertEqual(parser.parse_args(["seen", "list", "--scope", "daily", "--days", "7"]).seen_action, "list")
+        self.assertEqual(
+            parser.parse_args(["seen", "mark", "--scope", "daily", "https://example.com/a"]).targets,
+            ["https://example.com/a"],
+        )
+        self.assertEqual(parser.parse_args(["seen", "clear", "--older-than-days", "30"]).older_than_days, 30.0)
+
+        self.assertTrue(parser.parse_args(["history", "save", "--profile", "tech-news", "--mark-seen"]).mark_seen)
+        self.assertEqual(parser.parse_args(["history", "list", "--days", "14", "--profile", "tech-news"]).days, 14)
+        self.assertEqual(parser.parse_args(["history", "search", "vllm", "--limit", "5"]).limit, 5)
+        self.assertEqual(parser.parse_args(["history", "show", "2026-12-25-tech-news"]).briefing_id, "2026-12-25-tech-news")
+
+        self.assertEqual(parser.parse_args(["init"]).command, "init")
+        self.assertEqual(parser.parse_args(["config", "validate"]).config_action, "validate")
+        self.assertEqual(parser.parse_args(["config", "show"]).config_action, "show")
+        self.assertEqual(parser.parse_args(["config", "summary"]).config_action, "summary")
+        self.assertEqual(parser.parse_args(["config", "add-repo", "vllm-project/vllm"]).repo, "vllm-project/vllm")
+        self.assertEqual(
+            parser.parse_args(["config", "add-rss", "blog", "https://example.com/rss", "--name", "Blog"]).name,
+            "Blog",
+        )
+        self.assertEqual(parser.parse_args(["config", "add-preset", "fast", "hn,lobsters"]).csv_specs, "hn,lobsters")
+
+        exp_args = parser.parse_args(
+            ["export", "--input", "in.md", "--format", "html", "--output", "out.html", "--title", "Digest"]
+        )
+        self.assertEqual(exp_args.file, "in.md")
+        self.assertEqual(exp_args.out, "out.html")
+        self.assertEqual(exp_args.format, "html")
+        self.assertTrue(parser.parse_args(["export", "--latest"]).latest)
+        self.assertEqual(parser.parse_args(["export", "--preset", "ai-radar"]).preset, "ai-radar")
+
+        push_args = parser.parse_args(
+            ["push", "--target", "feishu", "--file", "brief.md", "--title", "Daily", "--dry-run"]
+        )
+        self.assertEqual(push_args.target, "feishu")
+        self.assertTrue(push_args.dry_run)
+
+        # End-to-end offline CLI dispatch check for history, seen, export --out, push --dry-run, config, init
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_path = tmp_path / "subscriptions.json"
+            cfg_path.write_text(json.dumps(DEFAULT_SUBSCRIPTIONS), encoding="utf-8")
+            md_in = tmp_path / "brief.md"
+            md_in.write_text("# Daily Test\n\n## Item\nRead https://example.com/x\n", encoding="utf-8")
+            html_out = tmp_path / "brief.html"
+
+            engine = IntelRadarEngine(
+                config=ConfigManager(cfg_path),
+                fetcher=_StubFetcher(),  # type: ignore[arg-type]
+                registry=ProviderRegistry(),
+                state_dir=tmp_path / "state",
+            )
+            env_patch = {
+                "INTEL_RADAR_CONFIG": str(cfg_path),
+                "INTEL_RADAR_STATE_DIR": str(tmp_path / "state"),
+                "FEISHU_WEBHOOK_URL": "",
+            }
+            with (
+                patch.dict(os.environ, env_patch, clear=False),
+                patch.object(server, "_get_engine", return_value=engine),
+                patch.object(server, "_close_engine", AsyncMock()),
+            ):
+                for cmd, check in (
+                    (["config", "validate"], lambda d: d["ok"] and d["valid"]),
+                    (["config", "summary"], lambda d: d["ok"] and d["counts"]["presets"] == 13),
+                    (["config", "add-repo", "owner/sample"], lambda d: d["ok"] and d["added"]),
+                    (["history", "save", "--file", str(md_in), "--profile", "tech-news", "--mark-seen"], lambda d: d["ok"] and d["data"]["marked_seen"] == 1),
+                    (["seen", "list", "--scope", "tech-news"], lambda d: d["ok"] and d["count"] == 1),
+                    (["history", "search", "Daily Test"], lambda d: d["ok"] and d["count"] >= 1),
+                    (["export", "--latest", "--format", "html", "--out", str(html_out)], lambda d: d["ok"] and html_out.is_file()),
+                    (["push", "--target", "feishu", "--latest", "--dry-run"], lambda d: d["ok"] and d["dry_run"] and d["endpoint"] == "[NOT_SET]"),
+                    (["seen", "clear", "--scope", "tech-news"], lambda d: d["ok"] and d["removed"] == 1),
+                ):
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc = cli.main(cmd)
+                    self.assertEqual(rc, 0, msg=f"{cmd} -> {buf.getvalue()}")
+                    parsed = json.loads(buf.getvalue())
+                    self.assertTrue(check(parsed), msg=f"{cmd} -> {parsed}")
+
+            buf_init = io.StringIO()
+            with (
+                patch.dict(os.environ, env_patch, clear=False),
+                patch.object(wizard, "run_interactive_wizard", return_value={"ok": True}) as mock_wiz,
+                redirect_stdout(buf_init),
+            ):
+                rc_init = cli.main(["init"])
+            self.assertEqual(rc_init, 0)
+            mock_wiz.assert_called_once()
+
 
 class StaticConfigAndSkillParityTest(unittest.TestCase):
     def test_subscriptions_json_matches_defaults(self) -> None:
         subs_path = REPO_ROOT / "subscriptions.json"
         data = json.loads(subs_path.read_text(encoding="utf-8"))
         self.assertEqual(data, DEFAULT_SUBSCRIPTIONS)
-        self.assertEqual(len(data["presets"]), 12)
+        self.assertEqual(len(data["presets"]), 13)
+        self.assertIn("vertical-watch", data["presets"])
 
     def test_mcp_config_and_skills_static_check(self) -> None:
         license_path = REPO_ROOT / "LICENSE"
@@ -451,6 +654,14 @@ class StaticConfigAndSkillParityTest(unittest.TestCase):
             self.assertIn(tool, skill_text)
         for prov in EXPECTED_31_PROVIDERS:
             self.assertIn(f"`{prov}`", skill_text)
+
+        profiles_dir = REPO_ROOT / "skills" / "intel-radar" / "profiles"
+        for profile_name in ("README.md", "tech-news.md", "deep-reads.md", "cn-pulse.md", "vertical-watch.md"):
+            self.assertTrue((profiles_dir / profile_name).is_file(), f"Missing profile {profile_name}")
+
+        installed_skill = Path.home() / ".agents" / "skills" / "intel-radar" / "SKILL.md"
+        if installed_skill.is_file():
+            self.assertEqual(installed_skill.read_text(encoding="utf-8"), skill_text)
 
         mcp_cfg_path = Path.home() / ".gemini" / "config" / "mcp_config.json"
         if mcp_cfg_path.is_file():

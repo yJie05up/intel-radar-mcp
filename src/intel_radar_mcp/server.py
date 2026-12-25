@@ -112,6 +112,9 @@ async def get_radar(
     limit: int = 20,
     cross_source_only: bool = False,
     force_refresh: bool = False,
+    exclude_seen: bool = False,
+    seen_scope: str = "default",
+    mark_seen: bool = False,
 ) -> dict[str, Any]:
     """Fetch, deduplicate, score, and rank cross-platform intelligence signals.
 
@@ -122,8 +125,8 @@ async def get_radar(
 
     Args:
         preset: Preset bundle name (``ai-radar``, ``dev-infra``, ``deep-reads``,
-            ``video-brief``, ``cn-pulse``, ``x-focus``, ``all``). Ignored when
-            ``sources`` is explicitly provided.
+            ``video-brief``, ``cn-pulse``, ``x-focus``, ``vertical-watch``,
+            ``all``). Ignored when ``sources`` is explicitly provided.
         sources: Optional explicit list of source specs (e.g.
             ``["x:ai-ml", "hn", "hf:papers"]``).
         topic: Optional topic filter (for X supports the 12 Thread Navigator
@@ -136,6 +139,10 @@ async def get_radar(
         cross_source_only: If True, keep only signals corroborated across 2+
             distinct sources (``consensus_count >= 2``).
         force_refresh: Bypass local disk cache and fetch live upstream data.
+        exclude_seen: Filter out items previously recorded in ``seen_scope``
+            before slicing to ``limit``.
+        seen_scope: Ledger scope name used when reading or recording seen items.
+        mark_seen: Record returned items as seen in ``seen_scope``.
 
     Returns:
         Envelope dict with ``ok``, ``data`` (list of SignalItem dicts), and
@@ -151,6 +158,9 @@ async def get_radar(
             limit=limit,
             cross_source_only=cross_source_only,
             force_refresh=force_refresh,
+            exclude_seen=exclude_seen,
+            seen_scope=seen_scope,
+            mark_seen=mark_seen,
         )
         return _ok([item.to_dict() for item in items], meta)
     except RadarError as exc:
@@ -170,6 +180,9 @@ async def get_source_feed(
     limit: int = 15,
     sort_by: str = "score",
     force_refresh: bool = False,
+    exclude_seen: bool = False,
+    seen_scope: str = "default",
+    mark_seen: bool = False,
 ) -> dict[str, Any]:
     """Fetch a feed directly from a single intel source.
 
@@ -194,6 +207,10 @@ async def get_source_feed(
         limit: Maximum items to return.
         sort_by: Sort mode (e.g. ``"score"``, ``"views"``, ``"site_rank"``).
         force_refresh: Bypass local disk cache and fetch live upstream data.
+        exclude_seen: Filter out items previously recorded in ``seen_scope``
+            before slicing to ``limit``.
+        seen_scope: Ledger scope name used when reading or recording seen items.
+        mark_seen: Record returned items as seen in ``seen_scope``.
 
     Returns:
         Envelope dict with ``ok``, ``data`` (list of SignalItem dicts), and
@@ -210,6 +227,9 @@ async def get_source_feed(
             limit=limit,
             sort_by=sort_by,
             force_refresh=force_refresh,
+            exclude_seen=exclude_seen,
+            seen_scope=seen_scope,
+            mark_seen=mark_seen,
         )
         return _ok([item.to_dict() for item in items], meta)
     except RadarError as exc:

@@ -89,6 +89,13 @@ DEFAULT_SUBSCRIPTIONS: dict[str, Any] = {
         "x-focus": [
             "x",
         ],
+        "vertical-watch": [
+            "github:releases",
+            "custom_rss",
+            "substack",
+            "youtube",
+            "hf:papers",
+        ],
         "all": [
             "x",
             "bsky",
@@ -220,6 +227,15 @@ DEFAULT_SUBSCRIPTIONS: dict[str, Any] = {
     "facebook_pages": [
         "https://www.facebook.com/Meta",
     ],
+    "github_repos": [
+        "modelcontextprotocol/python-sdk",
+        "vllm-project/vllm",
+        "ollama/ollama",
+    ],
+    "github_users": [
+        "karpathy",
+        "simonw",
+    ],
     "filters": {
         "mute_keywords": [],
         "mute_domains": [],
@@ -232,6 +248,13 @@ DEFAULT_SUBSCRIPTIONS: dict[str, Any] = {
         "feed_ttl_sec": 7200,
         "search_ttl_sec": 3600,
         "detail_ttl_sec": 86400,
+    },
+    "state": {
+        "seen_ttl_days": 30,
+        "history_default_days": 30,
+    },
+    "reader": {
+        "fallback": "none",
     },
 }
 
@@ -273,7 +296,7 @@ class ConfigManager:
     def _merge_defaults(self, loaded: dict[str, Any]) -> dict[str, Any]:
         merged = copy.deepcopy(DEFAULT_SUBSCRIPTIONS)
         for key, value in loaded.items():
-            if key in ("presets", "filters", "socq") and isinstance(value, dict):
+            if key in ("presets", "filters", "socq", "state", "reader") and isinstance(value, dict):
                 base_section = merged.get(key, {})
                 if isinstance(base_section, dict):
                     combined = copy.deepcopy(base_section)
@@ -345,6 +368,19 @@ class ConfigManager:
             if raw_cache_dir
             else str(_DEFAULT_REPO_ROOT / ".cache")
         )
+        raw_state_dir = os.environ.get("INTEL_RADAR_STATE_DIR", "").strip()
+        state_dir = (
+            str(Path(raw_state_dir).expanduser())
+            if raw_state_dir
+            else str(_DEFAULT_REPO_ROOT / ".state")
+        )
+        cfg = self.get()
+        reader_cfg = cfg.get("reader") if isinstance(cfg.get("reader"), dict) else {}
+        raw_reader_fallback = (
+            os.environ.get("INTEL_RADAR_READER_FALLBACK", "").strip()
+            or str(reader_cfg.get("fallback") or "none").strip()
+        ).lower()
+        reader_fallback = "jina" if raw_reader_fallback == "jina" else "none"
         return {
             "youtube_api_key_set": bool(os.environ.get("YOUTUBE_API_KEY", "").strip()),
             "youtube_proxy_configured": bool(
@@ -354,8 +390,19 @@ class ConfigManager:
             "reddit_client_secret_set": reddit_secret_set,
             "reddit_oauth_configured": reddit_id_set and reddit_secret_set,
             "socq_api_key_set": bool(os.environ.get("SOCQ_API_KEY", "").strip()),
+            "github_token_set": bool(os.environ.get("GITHUB_TOKEN", "").strip()),
+            "reader_fallback": reader_fallback,
+            "feishu_webhook_set": bool(os.environ.get("FEISHU_WEBHOOK_URL", "").strip()),
+            "dingtalk_webhook_set": bool(os.environ.get("DINGTALK_WEBHOOK_URL", "").strip()),
+            "slack_webhook_set": bool(os.environ.get("SLACK_WEBHOOK_URL", "").strip()),
+            "smtp_configured": (
+                bool(os.environ.get("SMTP_HOST", "").strip())
+                and bool(os.environ.get("SMTP_FROM", "").strip())
+                and bool(os.environ.get("SMTP_TO", "").strip())
+            ),
             "newsnow_base_url": newsnow_url,
             "cache_dir": cache_dir,
+            "state_dir": state_dir,
             "config_path": str(self.config_path),
             "config_exists": self.config_path.is_file(),
         }

@@ -2,21 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import html as html_mod
+import os
 import re
 import time
+from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import parse_qs, quote, quote_plus, urlparse
+from urllib.parse import parse_qs, quote, quote_plus, unquote, urlparse, urlsplit
 
 from lxml import etree, html as lxml_html
 
 from ..config import ConfigManager
-from ..dedup import canonicalize_url
+from ..dedup import canonicalize_url, parse_published_datetime
 from ..http_base import (
     HttpFetcher,
+    extract_html_metadata,
     html_to_markdown,
     is_exact_host,
     normalize_signal_score,
+    parse_rss_or_atom,
     truncate_markdown,
 )
 from ..models import RadarError, SignalDetail, SignalItem, SourceStatus
@@ -38,10 +43,145 @@ _GITHUB_TTL = 3600
 _GITHUB_STARS_PERIOD_SCALE = 500.0
 _GITHUB_TOTAL_STARS_SCALE = 20000.0
 _GITHUB_LANG_RE = re.compile(r"^[A-Za-z0-9_+#.-]+$")
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_GITHUB_USER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+_GITHUB_HOSTS = ("github.com",)
+_GITHUB_RESERVED_PATHS: frozenset[str] = frozenset(
+    {
+        "trending",
+        "topics",
+        "explore",
+        "search",
+        "settings",
+        "notifications",
+        "orgs",
+        "marketplace",
+        "sponsors",
+        "features",
+        "pricing",
+        "login",
+        "join",
+        "about",
+        "collections",
+        "events",
+        "new",
+        "apps",
+        "issues",
+        "pulls",
+        "security",
+        "enterprise",
+    }
+)
+_GITHUB_PAT_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
 _PERIOD_STARS_RE = re.compile(
     r"([\d,]+)\s+stars?\s+(?:today|this\s+week|this\s+month)",
     re.IGNORECASE,
 )
+
+
+def _github_headers(atom: bool = True) -> dict[str, str]:
+    accept = (
+        "application/atom+xml,application/xml;q=0.9,*/*;q=0.8"
+        if atom
+        else "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"
+    )
+    headers: dict[str, str] = {"Accept": accept}
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _redact_github_token(text: str) -> str:
+    if not text:
+        return text
+    redacted = text
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if token:
+        redacted = redacted.replace(token, "[REDACTED]")
+    redacted = _GITHUB_PAT_RE.sub("[REDACTED]", redacted)
+    return redacted
+
+
+def _is_valid_github_repo(value: str) -> bool:
+    if not _GITHUB_REPO_RE.fullmatch(value):
+        return False
+    owner, repo = value.split("/", 1)
+    if owner in (".", "..") or repo in (".", ".."):
+        return False
+    return True
+
+
+def _github_recency_score(published_at: str | None, *, kind: str) -> float:
+    dt = parse_published_datetime(published_at) if published_at else None
+    age_hours = (
+        (datetime.now(timezone.utc) - dt).total_seconds() / 3600.0
+        if dt is not None
+        else float("inf")
+    )
+    if kind == "release":
+        if age_hours <= 24:
+            return 82.0
+        if age_hours <= 72:
+            return 76.0
+        if age_hours <= 168:
+            return 70.0
+        return 62.0
+    if age_hours <= 24:
+        return 70.0
+    if age_hours <= 72:
+        return 62.0
+    if age_hours <= 168:
+        return 55.0
+    return 48.0
+
+
+def _extract_release_tag(url: str, fallback: str = "") -> str:
+    if not url:
+        return fallback
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return fallback
+    m = re.search(r"/releases/tag/(.+?)/?$", path)
+    if not m:
+        return fallback
+    return unquote(m.group(1)).strip() or fallback
+
+
+def _parse_github_url(url_or_id: str) -> tuple[str, str, str, str] | None:
+    if not isinstance(url_or_id, str):
+        return None
+    raw = url_or_id.strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not is_exact_host(host, _GITHUB_HOSTS) or host not in ("github.com", "www.github.com"):
+        return None
+    segs = [seg for seg in parsed.path.split("/") if seg]
+    if len(segs) < 2:
+        return None
+    owner, repo = segs[0], segs[1]
+    if owner.lower() in _GITHUB_RESERVED_PATHS:
+        return None
+    if not _is_valid_github_repo(f"{owner}/{repo}"):
+        return None
+    if len(segs) == 2:
+        return ("repo", owner, repo, "")
+    if len(segs) >= 5 and segs[2].lower() == "releases" and segs[3].lower() == "tag":
+        tag_segs = segs[4:]
+        if any(s in (".", "..") for s in tag_segs):
+            return None
+        tag = unquote("/".join(tag_segs)).strip()
+        if tag:
+            return ("release", owner, repo, tag)
+    return None
 
 _DEVTO_TTL = 1800
 _DEVTO_SCALE = 200.0
@@ -665,15 +805,139 @@ def _parse_github_trending(raw_html: str, *, since: str, url: str) -> list[Signa
 
 
 class GitHubTrendingProvider(BaseProvider):
-    """Fetch GitHub Trending repositories."""
+    """Fetch GitHub Trending repositories, release Atom feeds, user activity, and README/release details."""
 
     name = "github"
-    display_name = "GitHub Trending"
+    display_name = "GitHub Trending & Releases"
     category = "tech"
+    supports_author = True
+    supports_read = True
 
     def __init__(self, config: ConfigManager, fetcher: HttpFetcher) -> None:
         self.config = config
         self.fetcher = fetcher
+
+    async def _fetch_text_redacted(
+        self,
+        url: str,
+        *,
+        ttl_sec: int,
+        force_refresh: bool,
+        headers: dict[str, str],
+    ) -> tuple[str, bool, float]:
+        try:
+            return await self.fetcher.fetch_text(
+                url,
+                ttl_sec=ttl_sec,
+                force_refresh=force_refresh,
+                headers=headers,
+                source=self.name,
+            )
+        except RadarError as exc:
+            raise RadarError(
+                exc.code,
+                _redact_github_token(exc.message),
+                source=exc.source or self.name,
+                status_code=exc.status_code,
+                url=_redact_github_token(exc.url) if exc.url else None,
+            ) from exc
+        except Exception as exc:
+            raise RadarError(
+                "internal_error",
+                _redact_github_token(str(exc)),
+                source=self.name,
+                url=_redact_github_token(url),
+            ) from exc
+
+    async def _fetch_repo_releases(
+        self,
+        repo: str,
+        *,
+        force_refresh: bool = False,
+    ) -> tuple[list[SignalItem], list[SignalItem], bool, float, str]:
+        owner, name = repo.split("/", 1)
+        atom_url = f"https://github.com/{owner}/{name}/releases.atom"
+        xml_text, cache_hit, fetched_at = await self._fetch_text_redacted(
+            atom_url,
+            ttl_sec=_GITHUB_TTL,
+            force_refresh=force_refresh,
+            headers=_github_headers(atom=True),
+        )
+        raw_items = parse_rss_or_atom(xml_text, source=self.name, default_author=owner)
+        light_items: list[SignalItem] = []
+        for entry in raw_items:
+            tag = _extract_release_tag(entry.url, fallback=entry.title or entry.id.rsplit(":", 1)[-1])
+            score = _github_recency_score(entry.published_at, kind="release")
+            light_items.append(
+                SignalItem(
+                    id=f"github:release:{repo}@{tag}",
+                    source="github",
+                    title=entry.title or f"{repo} {tag}",
+                    url=entry.url or f"https://github.com/{repo}/releases/tag/{quote(tag, safe='/')}",
+                    canonical_url=canonicalize_url(
+                        entry.url or f"https://github.com/{repo}/releases/tag/{quote(tag, safe='/')}"
+                    ),
+                    discussion_url=entry.url or f"https://github.com/{repo}/releases/tag/{quote(tag, safe='/')}",
+                    author=entry.author or owner,
+                    summary=entry.summary,
+                    published_at=entry.published_at,
+                    content_type="release",
+                    tags=["github", "release", owner, name],
+                    metrics={"repo": repo, "tag": tag},
+                    signal_score=score,
+                    consensus_count=1,
+                    matched_sources=["github"],
+                    extra={"repo": repo, "tag": tag},
+                )
+            )
+        return (light_items, raw_items, cache_hit, fetched_at, atom_url)
+
+    async def _fetch_user_activity(
+        self,
+        username: str,
+        *,
+        force_refresh: bool = False,
+    ) -> tuple[list[SignalItem], bool, float, str]:
+        atom_url = f"https://github.com/{username}.atom"
+        xml_text, cache_hit, fetched_at = await self._fetch_text_redacted(
+            atom_url,
+            ttl_sec=_GITHUB_TTL,
+            force_refresh=force_refresh,
+            headers=_github_headers(atom=True),
+        )
+        raw_items = parse_rss_or_atom(xml_text, source=self.name, default_author=username)
+        items: list[SignalItem] = []
+        for entry in raw_items:
+            score = _github_recency_score(entry.published_at, kind="activity")
+            items.append(
+                SignalItem(
+                    id=entry.id,
+                    source="github",
+                    title=entry.title,
+                    url=entry.url or f"https://github.com/{username}",
+                    canonical_url=canonicalize_url(entry.url or f"https://github.com/{username}"),
+                    discussion_url=entry.url or f"https://github.com/{username}",
+                    author=entry.author or username,
+                    summary=entry.summary,
+                    published_at=entry.published_at,
+                    content_type="activity",
+                    tags=["github", "activity", username],
+                    metrics={"username": username},
+                    signal_score=score,
+                    consensus_count=1,
+                    matched_sources=["github"],
+                    extra={"username": username},
+                )
+            )
+        return (items, cache_hit, fetched_at, atom_url)
+
+    @staticmethod
+    def _sort_atom_items(items: list[SignalItem], sort_by: str) -> list[SignalItem]:
+        if (sort_by or "score").strip().lower() == "date":
+            items.sort(key=lambda it: (it.published_at or "", it.signal_score), reverse=True)
+        else:
+            items.sort(key=lambda it: (it.signal_score, it.published_at or ""), reverse=True)
+        return items
 
     async def fetch_feed(
         self,
@@ -688,12 +952,207 @@ class GitHubTrendingProvider(BaseProvider):
         force_refresh: bool = False,
     ) -> ProviderFetchResult:
         del content_type, pages
-        tf = (timeframe or "daily").strip().lower()
-        since = tf if tf in ("daily", "weekly", "monthly") else "daily"
         limit = max(1, min(50, int(limit)))
         threshold = max(0.0, float(min_score))
 
-        lang = (category or "").strip()
+        raw_cat = (category or "").strip()
+        cat_low = raw_cat.lower()
+
+        if cat_low == "releases":
+            raw_repos = self.config.get().get("github_repos", [])
+            repos: list[str] = []
+            warnings: list[str] = []
+            if isinstance(raw_repos, list):
+                for r in raw_repos:
+                    slug = str(r).strip() if r is not None else ""
+                    if slug.lower().startswith("repo:"):
+                        slug = slug.split(":", 1)[1].strip()
+                    if _is_valid_github_repo(slug):
+                        repos.append(slug)
+                    elif slug:
+                        warnings.append(f"Invalid repo skipped: {_redact_github_token(slug)}")
+            if not repos:
+                return ProviderFetchResult(
+                    items=[],
+                    status=SourceStatus(
+                        source=self.name,
+                        ok=True,
+                        enabled=True,
+                        cache_hit=False,
+                        item_count=0,
+                        fetched_at=time.time(),
+                        warning=" | ".join(warnings) if warnings else "No repositories configured in github_repos.",
+                    ),
+                    source_urls=[],
+                )
+            results = await asyncio.gather(
+                *(self._fetch_repo_releases(r, force_refresh=force_refresh) for r in repos),
+                return_exceptions=True,
+            )
+            items: list[SignalItem] = []
+            source_urls: list[str] = []
+            all_cache_hit = True
+            latest_fetched_at = 0.0
+            ok_count = 0
+            first_error: dict[str, Any] | None = None
+            for repo, res in zip(repos, results):
+                if isinstance(res, BaseException):
+                    msg = _redact_github_token(str(res))
+                    warnings.append(f"{repo} failed: {msg}")
+                    if first_error is None:
+                        code = res.code if isinstance(res, RadarError) else "internal_error"
+                        first_error = {"code": code, "message": msg, "source": self.name}
+                    continue
+                repo_items, _, hit, fetched_at, atom_url = res
+                ok_count += 1
+                all_cache_hit = all_cache_hit and hit
+                latest_fetched_at = max(latest_fetched_at, fetched_at)
+                source_urls.append(atom_url)
+                items.extend(it for it in repo_items if it.signal_score >= threshold)
+            self._sort_atom_items(items, sort_by)
+            selected = items[:limit]
+            warning_text = " | ".join(warnings) if warnings else None
+            if ok_count == 0 and first_error is not None:
+                return ProviderFetchResult(
+                    items=[],
+                    status=SourceStatus(
+                        source=self.name,
+                        ok=False,
+                        enabled=True,
+                        cache_hit=False,
+                        item_count=0,
+                        fetched_at=time.time(),
+                        error=first_error,
+                        warning=warning_text,
+                    ),
+                    source_urls=source_urls,
+                )
+            return ProviderFetchResult(
+                items=selected,
+                status=SourceStatus(
+                    source=self.name,
+                    ok=True,
+                    enabled=True,
+                    cache_hit=all_cache_hit,
+                    item_count=len(selected),
+                    fetched_at=latest_fetched_at or time.time(),
+                    warning=warning_text,
+                ),
+                source_urls=source_urls,
+            )
+
+        if cat_low.startswith("repo:") or _is_valid_github_repo(raw_cat):
+            repo_slug = raw_cat.split(":", 1)[1].strip() if cat_low.startswith("repo:") else raw_cat
+            if not _is_valid_github_repo(repo_slug):
+                raise RadarError(
+                    "invalid_argument",
+                    f"Invalid GitHub repository {_redact_github_token(raw_cat)!r}",
+                    source=self.name,
+                )
+            repo_items, _, cache_hit, fetched_at, atom_url = await self._fetch_repo_releases(
+                repo_slug, force_refresh=force_refresh
+            )
+            filtered = [it for it in repo_items if it.signal_score >= threshold]
+            self._sort_atom_items(filtered, sort_by)
+            selected = filtered[:limit]
+            return ProviderFetchResult(
+                items=selected,
+                status=SourceStatus(
+                    source=self.name,
+                    ok=True,
+                    enabled=True,
+                    cache_hit=cache_hit,
+                    item_count=len(selected),
+                    fetched_at=fetched_at,
+                ),
+                source_urls=[atom_url],
+            )
+
+        if cat_low == "users":
+            raw_users = self.config.get().get("github_users", [])
+            users: list[str] = []
+            warnings = []
+            if isinstance(raw_users, list):
+                for u in raw_users:
+                    handle = str(u).strip().lstrip("@").strip() if u is not None else ""
+                    if _GITHUB_USER_RE.fullmatch(handle):
+                        users.append(handle)
+                    elif handle:
+                        warnings.append(f"Invalid user skipped: {_redact_github_token(handle)}")
+            if not users:
+                return ProviderFetchResult(
+                    items=[],
+                    status=SourceStatus(
+                        source=self.name,
+                        ok=True,
+                        enabled=True,
+                        cache_hit=False,
+                        item_count=0,
+                        fetched_at=time.time(),
+                        warning=" | ".join(warnings) if warnings else "No users configured in github_users.",
+                    ),
+                    source_urls=[],
+                )
+            results = await asyncio.gather(
+                *(self._fetch_user_activity(u, force_refresh=force_refresh) for u in users),
+                return_exceptions=True,
+            )
+            items = []
+            source_urls = []
+            all_cache_hit = True
+            latest_fetched_at = 0.0
+            ok_count = 0
+            first_error = None
+            for user, res in zip(users, results):
+                if isinstance(res, BaseException):
+                    msg = _redact_github_token(str(res))
+                    warnings.append(f"{user} failed: {msg}")
+                    if first_error is None:
+                        code = res.code if isinstance(res, RadarError) else "internal_error"
+                        first_error = {"code": code, "message": msg, "source": self.name}
+                    continue
+                user_items, hit, fetched_at, atom_url = res
+                ok_count += 1
+                all_cache_hit = all_cache_hit and hit
+                latest_fetched_at = max(latest_fetched_at, fetched_at)
+                source_urls.append(atom_url)
+                items.extend(it for it in user_items if it.signal_score >= threshold)
+            self._sort_atom_items(items, sort_by)
+            selected = items[:limit]
+            warning_text = " | ".join(warnings) if warnings else None
+            if ok_count == 0 and first_error is not None:
+                return ProviderFetchResult(
+                    items=[],
+                    status=SourceStatus(
+                        source=self.name,
+                        ok=False,
+                        enabled=True,
+                        cache_hit=False,
+                        item_count=0,
+                        fetched_at=time.time(),
+                        error=first_error,
+                        warning=warning_text,
+                    ),
+                    source_urls=source_urls,
+                )
+            return ProviderFetchResult(
+                items=selected,
+                status=SourceStatus(
+                    source=self.name,
+                    ok=True,
+                    enabled=True,
+                    cache_hit=all_cache_hit,
+                    item_count=len(selected),
+                    fetched_at=latest_fetched_at or time.time(),
+                    warning=warning_text,
+                ),
+                source_urls=source_urls,
+            )
+
+        tf = (timeframe or "daily").strip().lower()
+        since = tf if tf in ("daily", "weekly", "monthly") else "daily"
+
+        lang = raw_cat
         if lang and lang.lower() != "all":
             if not _GITHUB_LANG_RE.fullmatch(lang):
                 raise RadarError(
@@ -737,6 +1196,326 @@ class GitHubTrendingProvider(BaseProvider):
                 fetched_at=fetched_at,
             ),
             source_urls=[url],
+        )
+
+    async def get_author(
+        self,
+        handle: str,
+        min_score: float = 0,
+        limit: int = 15,
+        force_refresh: bool = False,
+    ) -> tuple[dict[str, Any], ProviderFetchResult]:
+        raw = (handle or "").strip()
+        if not raw:
+            raise RadarError("invalid_argument", "handle must not be empty", source=self.name)
+        limit = max(1, min(50, int(limit)))
+        threshold = max(0.0, float(min_score))
+
+        if "/" in raw:
+            if not _is_valid_github_repo(raw):
+                raise RadarError(
+                    "invalid_argument",
+                    f"Invalid GitHub repository handle {_redact_github_token(raw)!r}",
+                    source=self.name,
+                )
+            items, _, cache_hit, fetched_at, atom_url = await self._fetch_repo_releases(
+                raw, force_refresh=force_refresh
+            )
+            filtered = [it for it in items if it.signal_score >= threshold]
+            self._sort_atom_items(filtered, "score")
+            selected = filtered[:limit]
+            profile: dict[str, Any] = {
+                "handle": raw,
+                "type": "repo",
+                "url": f"https://github.com/{raw}",
+                "feed_url": atom_url,
+                "item_count": len(selected),
+            }
+            return (
+                profile,
+                ProviderFetchResult(
+                    items=selected,
+                    status=SourceStatus(
+                        source=self.name,
+                        ok=True,
+                        enabled=True,
+                        cache_hit=cache_hit,
+                        item_count=len(selected),
+                        fetched_at=fetched_at,
+                    ),
+                    source_urls=[atom_url],
+                ),
+            )
+
+        username = raw.lstrip("@").strip()
+        if not _GITHUB_USER_RE.fullmatch(username):
+            raise RadarError(
+                "invalid_argument",
+                f"Invalid GitHub username {_redact_github_token(raw)!r}",
+                source=self.name,
+            )
+        items, cache_hit, fetched_at, atom_url = await self._fetch_user_activity(
+            username, force_refresh=force_refresh
+        )
+        filtered = [it for it in items if it.signal_score >= threshold]
+        self._sort_atom_items(filtered, "score")
+        selected = filtered[:limit]
+        profile = {
+            "handle": username,
+            "type": "user",
+            "url": f"https://github.com/{username}",
+            "feed_url": atom_url,
+            "item_count": len(selected),
+        }
+        return (
+            profile,
+            ProviderFetchResult(
+                items=selected,
+                status=SourceStatus(
+                    source=self.name,
+                    ok=True,
+                    enabled=True,
+                    cache_hit=cache_hit,
+                    item_count=len(selected),
+                    fetched_at=fetched_at,
+                ),
+                source_urls=[atom_url],
+            ),
+        )
+
+    def can_read(self, url_or_id: str) -> bool:
+        return _parse_github_url(url_or_id) is not None
+
+    async def read_item(
+        self,
+        url_or_id: str,
+        *,
+        include_comments: bool = True,
+        max_chars: int = 24000,
+        force_refresh: bool = False,
+    ) -> tuple[SignalDetail, SourceStatus]:
+        del include_comments
+        parsed = _parse_github_url(url_or_id)
+        if parsed is None:
+            raise RadarError(
+                "invalid_argument",
+                f"Unsupported GitHub URL: {_redact_github_token(str(url_or_id))!r}",
+                source=self.name,
+            )
+        max_chars = int(max_chars)
+        if max_chars <= 0:
+            raise RadarError("invalid_argument", "max_chars must be > 0", source=self.name)
+
+        kind, owner, repo, tag = parsed
+        repo_slug = f"{owner}/{repo}"
+
+        if kind == "release":
+            release_url = f"https://github.com/{repo_slug}/releases/tag/{quote(tag, safe='/')}"
+            _, raw_entries, cache_hit, fetched_at, _ = await self._fetch_repo_releases(
+                repo_slug, force_refresh=force_refresh
+            )
+            matched_entry: SignalItem | None = None
+            tag_low = tag.lower()
+            for entry in raw_entries:
+                entry_tag = _extract_release_tag(entry.url)
+                if entry_tag and (entry_tag == tag or entry_tag.lower() == tag_low):
+                    matched_entry = entry
+                    break
+                if entry.url and entry.url.rstrip("/").lower().endswith(f"/releases/tag/{tag_low}"):
+                    matched_entry = entry
+                    break
+
+            media_urls: list[str] = []
+            if matched_entry is not None:
+                content_html = str(matched_entry.extra.get("content_html") or "")
+                body_md, media_urls, _ = html_to_markdown(
+                    content_html, base_url=release_url, max_chars=max(1000, max_chars)
+                )
+                title = matched_entry.title or f"{repo_slug} {tag}"
+                author = matched_entry.author or owner
+                published_at = matched_entry.published_at
+                sections = [
+                    f"# {title}",
+                    f"- Repository: {repo_slug}\n- Tag: {tag}\n- URL: {release_url}",
+                ]
+                if body_md.strip():
+                    sections.append(body_md.strip())
+                markdown, truncated = truncate_markdown("\n\n".join(sections).strip(), max_chars)
+                detail = SignalDetail(
+                    id=f"github:release:{repo_slug}@{tag}",
+                    source=self.name,
+                    title=title,
+                    url=release_url,
+                    author=author,
+                    published_at=published_at,
+                    content_type="release",
+                    tags=["github", "release", owner, repo],
+                    metrics={"repo": repo_slug, "tag": tag},
+                    markdown=markdown,
+                    truncated=truncated,
+                    media_urls=media_urls,
+                )
+                return (
+                    detail,
+                    SourceStatus(
+                        source=self.name,
+                        ok=True,
+                        enabled=True,
+                        cache_hit=cache_hit,
+                        item_count=1,
+                        fetched_at=fetched_at,
+                    ),
+                )
+
+            # Fallback: fetch the release HTML page directly when tag is absent from Atom.
+            page_html, page_hit, page_fetched_at = await self._fetch_text_redacted(
+                release_url,
+                ttl_sec=_GITHUB_TTL,
+                force_refresh=force_refresh,
+                headers=_github_headers(atom=False),
+            )
+            page_meta = extract_html_metadata(page_html)
+            snippet_html = page_html
+            try:
+                doc = lxml_html.fromstring(page_html)
+                matches = doc.xpath(
+                    "//*[contains(concat(' ', normalize-space(@class), ' '), ' markdown-body ')]"
+                )
+                if matches:
+                    best = max(matches, key=lambda n: len((n.text_content() or "").strip()))
+                    if len((best.text_content() or "").strip()) >= 20:
+                        snippet_html = lxml_html.tostring(best, encoding="unicode")
+            except Exception:
+                pass
+            body_md, media_urls, _ = html_to_markdown(
+                snippet_html, base_url=release_url, max_chars=max(1000, max_chars)
+            )
+            title = page_meta["title"] or f"{repo_slug} {tag}"
+            sections = [
+                f"# {title}",
+                f"- Repository: {repo_slug}\n- Tag: {tag}\n- URL: {release_url}",
+            ]
+            if body_md.strip():
+                sections.append(body_md.strip())
+            markdown, truncated = truncate_markdown("\n\n".join(sections).strip(), max_chars)
+            detail = SignalDetail(
+                id=f"github:release:{repo_slug}@{tag}",
+                source=self.name,
+                title=title,
+                url=release_url,
+                author=page_meta["author"] or owner,
+                published_at=page_meta["published_at"] or None,
+                content_type="release",
+                tags=["github", "release", owner, repo],
+                metrics={"repo": repo_slug, "tag": tag},
+                markdown=markdown,
+                truncated=truncated,
+                media_urls=media_urls,
+                warning="Tag not found in releases.atom; extracted from release HTML page.",
+            )
+            return (
+                detail,
+                SourceStatus(
+                    source=self.name,
+                    ok=True,
+                    enabled=True,
+                    cache_hit=page_hit,
+                    item_count=1,
+                    fetched_at=page_fetched_at,
+                    warning=detail.warning,
+                ),
+            )
+
+        # Repository README extraction.
+        repo_url = f"https://github.com/{repo_slug}"
+        warnings: list[str] = []
+        readme_md = ""
+        media_urls = []
+        cache_hit = False
+        fetched_at = 0.0
+        html_error: RadarError | None = None
+
+        try:
+            repo_html, cache_hit, fetched_at = await self._fetch_text_redacted(
+                repo_url,
+                ttl_sec=_GITHUB_TTL,
+                force_refresh=force_refresh,
+                headers=_github_headers(atom=False),
+            )
+            try:
+                doc = lxml_html.fromstring(repo_html)
+                best_node: Any = None
+                for xp in (
+                    "//*[@id='readme']//article[contains(concat(' ', normalize-space(@class), ' '), ' markdown-body ')]",
+                    "//*[@id='readme']",
+                    "//article[contains(concat(' ', normalize-space(@class), ' '), ' markdown-body ')]",
+                ):
+                    matches = doc.xpath(xp)
+                    if matches:
+                        best_node = max(matches, key=lambda n: len((n.text_content() or "").strip()))
+                        break
+                if best_node is not None:
+                    node_html = lxml_html.tostring(best_node, encoding="unicode")
+                    readme_md, media_urls, _ = html_to_markdown(
+                        node_html, base_url=repo_url, max_chars=max(1000, max_chars)
+                    )
+            except Exception as exc:
+                warnings.append(f"README HTML parse failed: {_redact_github_token(str(exc))}")
+        except RadarError as exc:
+            html_error = exc
+            warnings.append(f"Repository HTML fetch failed: {_redact_github_token(exc.message)}")
+
+        if len(readme_md.strip()) < 80:
+            raw_url = f"https://raw.githubusercontent.com/{repo_slug}/HEAD/README.md"
+            raw_headers = dict(_github_headers(atom=False))
+            raw_headers["Accept"] = "text/plain,text/markdown;q=0.9,*/*;q=0.8"
+            try:
+                raw_text, raw_hit, raw_fetched_at = await self._fetch_text_redacted(
+                    raw_url,
+                    ttl_sec=_GITHUB_TTL,
+                    force_refresh=force_refresh,
+                    headers=raw_headers,
+                )
+                if raw_text and len(raw_text.strip()) > len(readme_md.strip()):
+                    readme_md = raw_text.strip()
+                    cache_hit = raw_hit
+                    fetched_at = raw_fetched_at
+                    warnings.append("Used raw README.md fallback.")
+            except RadarError as exc:
+                if html_error is not None and not readme_md.strip():
+                    raise html_error from exc
+                warnings.append(f"Raw README fallback failed: {_redact_github_token(exc.message)}")
+
+        sections = [f"# {repo_slug}", f"- Repository: {repo_url}"]
+        if readme_md.strip():
+            sections.append(readme_md.strip())
+        markdown, truncated = truncate_markdown("\n\n".join(sections).strip(), max_chars)
+        warning_text = " | ".join(warnings) if warnings else None
+        detail = SignalDetail(
+            id=f"github:{repo_slug}",
+            source=self.name,
+            title=repo_slug,
+            url=repo_url,
+            author=owner,
+            content_type="repo",
+            tags=["github", "repo", owner, repo],
+            metrics={"repo": repo_slug},
+            markdown=markdown,
+            truncated=truncated,
+            media_urls=media_urls,
+            warning=warning_text,
+        )
+        return (
+            detail,
+            SourceStatus(
+                source=self.name,
+                ok=True,
+                enabled=True,
+                cache_hit=cache_hit,
+                item_count=1,
+                fetched_at=fetched_at or time.time(),
+                warning=warning_text,
+            ),
         )
 
 

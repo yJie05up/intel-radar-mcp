@@ -6,7 +6,9 @@ import asyncio
 import hashlib
 import logging
 import math
+import os
 import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -14,7 +16,14 @@ from lxml import html as lxml_html
 
 from .config import ConfigManager
 from .dedup import apply_filters, dedup_and_rank, is_exact_host
-from .http_base import HttpFetcher, html_to_markdown
+from .http_base import (
+    HttpFetcher,
+    extract_html_metadata,
+    fetch_reader_fallback,
+    html_to_markdown,
+    is_safe_public_url,
+    truncate_markdown,
+)
 from .models import (
     KNOWN_X_TOPICS,
     RadarError,
@@ -59,6 +68,7 @@ from .providers.tech_community import (
 from .providers.x_thread_navigator import XThreadNavigatorProvider
 from .providers.youtube import YouTubeProvider
 from .socq_client import SocQClient
+from .state import BriefingArchive, SeenLedger
 
 logger = logging.getLogger(__name__)
 
@@ -235,6 +245,7 @@ class IntelRadarEngine:
         fetcher: HttpFetcher | None = None,
         registry: ProviderRegistry | None = None,
         socq: SocQClient | None = None,
+        state_dir: Path | None = None,
     ) -> None:
         self.config = config if config is not None else ConfigManager()
         self.fetcher = fetcher if fetcher is not None else HttpFetcher()
@@ -250,6 +261,13 @@ class IntelRadarEngine:
             if registry is not None
             else build_default_registry(self.config, self.fetcher, socq=self.socq)
         )
+        effective_state_dir = (
+            Path(state_dir)
+            if state_dir is not None
+            else Path(self.config.env_status()["state_dir"])
+        )
+        self.seen = SeenLedger(effective_state_dir)
+        self.archive = BriefingArchive(effective_state_dir)
 
     async def aclose(self) -> None:
         if self._owns_socq:
@@ -305,6 +323,13 @@ class IntelRadarEngine:
                 "telegram_channels": list(cfg.get("telegram_channels", [])),
                 "douyin_users": list(cfg.get("douyin_users", [])),
                 "facebook_pages": list(cfg.get("facebook_pages", [])),
+                "github_repos": list(cfg.get("github_repos", [])),
+                "github_users": list(cfg.get("github_users", [])),
+            },
+            "state": {
+                "state_dir": str(self.seen.state_dir),
+                "seen_entries": self.seen.stats()["total_entries"],
+                "archived_briefings": len(self.archive.list_briefings()),
             },
         }
         meta = RadarMeta(
@@ -329,6 +354,9 @@ class IntelRadarEngine:
         limit: int = 20,
         cross_source_only: bool = False,
         force_refresh: bool = False,
+        exclude_seen: bool = False,
+        seen_scope: str = "default",
+        mark_seen: bool = False,
     ) -> tuple[list[SignalItem], RadarMeta]:
         cfg = self.config.get()
         presets: dict[str, list[str]] = cfg.get("presets", {})
@@ -451,6 +479,18 @@ class IntelRadarEngine:
             hours=hours,
             min_signal=min_signal,
         )
+        ttl_days = int((cfg.get("state") or {}).get("seen_ttl_days", 30))
+        extra_warnings: list[str] = []
+        if exclude_seen:
+            filtered, n_seen = self.seen.filter_unseen(
+                filtered,
+                scope=seen_scope,
+                ttl_days=ttl_days,
+            )
+            if n_seen > 0:
+                extra_warnings.append(
+                    f"Filtered {n_seen} previously seen item(s) in scope '{seen_scope}'."
+                )
         ranked = dedup_and_rank(
             filtered,
             consensus_boost=18.0,
@@ -458,12 +498,15 @@ class IntelRadarEngine:
             limit=limit,
             max_per_source=4 if len(specs) >= 3 else None,
         )
+        if mark_seen and ranked:
+            self.seen.mark_seen(ranked, scope=seen_scope, ttl_days=ttl_days)
         meta = _build_meta(
             statuses=statuses,
             source_urls=source_urls,
             raw_count=len(raw_items),
             filtered_count=len(filtered),
             deduped_count=len(ranked),
+            extra_warnings=extra_warnings or None,
         )
         return (ranked, meta)
 
@@ -478,6 +521,9 @@ class IntelRadarEngine:
         limit: int = 15,
         sort_by: str = "score",
         force_refresh: bool = False,
+        exclude_seen: bool = False,
+        seen_scope: str = "default",
+        mark_seen: bool = False,
     ) -> tuple[list[SignalItem], RadarMeta]:
         provider, spec_kwargs = self.registry.resolve_spec(source)
         enabled, reason = provider.is_enabled(self.config)
@@ -505,7 +551,8 @@ class IntelRadarEngine:
             sort_by=sort_by,
             force_refresh=force_refresh,
         )
-        filters = self.config.get().get("filters", {})
+        cfg = self.config.get()
+        filters = cfg.get("filters", {})
         mute_kw = filters.get("mute_keywords", [])
         mute_dom = filters.get("mute_domains", [])
         filtered = (
@@ -519,13 +566,28 @@ class IntelRadarEngine:
             if (mute_kw or mute_dom)
             else list(fetch_res.items)
         )
+        ttl_days = int((cfg.get("state") or {}).get("seen_ttl_days", 30))
+        extra_warnings: list[str] = []
+        if exclude_seen:
+            filtered, n_seen = self.seen.filter_unseen(
+                filtered,
+                scope=seen_scope,
+                ttl_days=ttl_days,
+            )
+            if n_seen > 0:
+                extra_warnings.append(
+                    f"Filtered {n_seen} previously seen item(s) in scope '{seen_scope}'."
+                )
         items = filtered[:limit] if limit > 0 else []
+        if mark_seen and items:
+            self.seen.mark_seen(items, scope=seen_scope, ttl_days=ttl_days)
         meta = _build_meta(
             statuses={provider.name: fetch_res.status.to_dict()},
             source_urls=fetch_res.source_urls,
             raw_count=len(fetch_res.items),
             filtered_count=len(filtered),
             deduped_count=len(items),
+            extra_warnings=extra_warnings or None,
         )
         return (items, meta)
 
@@ -543,16 +605,54 @@ class IntelRadarEngine:
         if not clean_query:
             raise RadarError("invalid_argument", "Search query must not be empty.")
 
-        filters = self.config.get().get("filters", {})
+        cfg = self.config.get()
+        filters = cfg.get("filters", {})
         statuses: dict[str, dict[str, Any]] = {}
         tasks: list[tuple[str, BaseProvider]] = []
+        history_items: list[SignalItem] = []
+        history_urls: list[str] = []
+        history_target_count = 0
 
         if sources is not None and len(sources) > 0:
             for spec in sources:
                 if not isinstance(spec, str) or not spec.strip():
                     continue
-                provider, _ = self.registry.resolve_spec(spec)
-                skey = _status_key(statuses, provider.name, spec.strip())
+                raw_spec = spec.strip()
+                low_spec = raw_spec.lower()
+                if low_spec == "history" or low_spec.startswith("history:"):
+                    hist_profile = (
+                        raw_spec.split(":", 1)[1].strip() or None
+                        if ":" in raw_spec
+                        else None
+                    )
+                    preferred_key = f"history:{hist_profile}" if hist_profile else "history"
+                    skey = _status_key(statuses, preferred_key, raw_spec)
+                    hist_days = (
+                        days
+                        if (days is not None and days > 0)
+                        else int((cfg.get("state") or {}).get("history_default_days", 30))
+                    )
+                    found = self.archive.search(
+                        clean_query,
+                        days=hist_days,
+                        profile=hist_profile,
+                        limit=max(15, limit),
+                    )
+                    statuses[skey] = SourceStatus(
+                        source="history",
+                        ok=True,
+                        enabled=True,
+                        cache_hit=True,
+                        item_count=len(found),
+                        fetched_at=time.time(),
+                    ).to_dict()
+                    history_items.extend(found)
+                    history_urls.extend(it.url for it in found if it.url)
+                    history_target_count += 1
+                    continue
+
+                provider, _ = self.registry.resolve_spec(raw_spec)
+                skey = _status_key(statuses, provider.name, raw_spec)
                 enabled, reason = provider.is_enabled(self.config)
                 if not enabled:
                     statuses[skey] = SourceStatus(
@@ -594,7 +694,7 @@ class IntelRadarEngine:
                 tasks.append((provider.name, provider))
 
         raw_items: list[SignalItem] = []
-        source_urls: list[str] = []
+        source_urls: list[str] = list(history_urls)
 
         if tasks:
             coros = [
@@ -642,25 +742,48 @@ class IntelRadarEngine:
                     source_urls.extend(fetch_res.source_urls)
 
         hours = days * 24 if (days is not None and days > 0) else None
-        filtered = apply_filters(
+        filtered_remote = apply_filters(
             raw_items,
             mute_keywords=filters.get("mute_keywords", []),
             mute_domains=filters.get("mute_domains", []),
             hours=hours,
             min_signal=min_score,
         )
-        search_cap = max(3, math.ceil(max(1, limit) / len(tasks))) if len(tasks) >= 2 else None
-        ranked = dedup_and_rank(
-            filtered,
-            consensus_boost=18.0,
-            cross_source_only=False,
-            limit=limit,
-            max_per_source=search_cap,
+        # Archive search already enforces the date-granular `days` window.
+        filtered_history = apply_filters(
+            history_items,
+            mute_keywords=filters.get("mute_keywords", []),
+            mute_domains=filters.get("mute_domains", []),
+            hours=None,
+            min_signal=min_score,
         )
+        raw_total = len(raw_items) + len(history_items)
+        filtered = filtered_remote + filtered_history
+        total_targets = len(tasks) + history_target_count
+
+        if not tasks and filtered_history:
+            ranked = sorted(
+                filtered_history,
+                key=lambda it: (float(it.signal_score), it.published_at or "", it.id),
+                reverse=True,
+            )[: max(0, limit)]
+        else:
+            search_cap = (
+                max(3, math.ceil(max(1, limit) / total_targets))
+                if total_targets >= 2
+                else None
+            )
+            ranked = dedup_and_rank(
+                filtered,
+                consensus_boost=18.0,
+                cross_source_only=False,
+                limit=limit,
+                max_per_source=search_cap,
+            )
         meta = _build_meta(
             statuses=statuses,
             source_urls=source_urls,
-            raw_count=len(raw_items),
+            raw_count=raw_total,
             filtered_count=len(filtered),
             deduped_count=len(ranked),
         )
@@ -723,6 +846,33 @@ class IntelRadarEngine:
         target = (url_or_id or "").strip()
         if not target:
             raise RadarError("invalid_argument", "url_or_id must not be empty.")
+
+        explicit_source = (source or "").strip().lower()
+        if (
+            explicit_source == "history"
+            or explicit_source.startswith("history:")
+            or (not explicit_source and target.lower().startswith("history:"))
+        ):
+            detail = self.archive.read(target)
+            truncated_md, is_truncated = truncate_markdown(detail.markdown, max_chars)
+            detail.markdown = truncated_md
+            detail.truncated = is_truncated
+            status = SourceStatus(
+                source="history",
+                ok=True,
+                enabled=True,
+                cache_hit=True,
+                item_count=1,
+                fetched_at=time.time(),
+            )
+            meta = _build_meta(
+                statuses={"history": status.to_dict()},
+                source_urls=[detail.url],
+                raw_count=1,
+                filtered_count=1,
+                deduped_count=1,
+            )
+            return (detail, meta)
 
         chosen: BaseProvider | None = None
         if source is not None and source.strip():
@@ -797,28 +947,129 @@ class IntelRadarEngine:
                 url=target,
             )
 
-        raw_html, cache_hit, fetched_at = await self.fetcher.fetch_text(
-            target,
-            ttl_sec=3600,
-            force_refresh=force_refresh,
-            source="generic",
-            check_cf=True,
-        )
-        title = _extract_html_title(raw_html, fallback=target)
+        safe, reason = is_safe_public_url(target)
+        if not safe:
+            raise RadarError(
+                "invalid_argument",
+                f"Refused unsafe URL: {reason}",
+                source="generic",
+                url=target,
+            )
+
+        cfg = self.config.get()
+        reader_mode = (
+            os.environ.get("INTEL_RADAR_READER_FALLBACK", "").strip()
+            or str((cfg.get("reader") or {}).get("fallback") or "none").strip()
+            or "none"
+        ).lower()
+
+        raw_html: str | None = None
+        cache_hit = False
+        fetched_at = time.time()
+        direct_err: RadarError | None = None
+        try:
+            raw_html, cache_hit, fetched_at = await self.fetcher.fetch_text(
+                target,
+                ttl_sec=3600,
+                force_refresh=force_refresh,
+                source="generic",
+                check_cf=True,
+            )
+        except RadarError as exc:
+            if exc.code in ("blocked", "http_error") and reader_mode == "jina":
+                direct_err = exc
+            else:
+                raise
+
+        if direct_err is not None:
+            try:
+                fb = await fetch_reader_fallback(
+                    self.fetcher,
+                    target,
+                    mode=reader_mode,
+                    ttl_sec=3600,
+                    force_refresh=force_refresh,
+                    max_chars=max_chars,
+                )
+            except RadarError as fb_exc:
+                if fb_exc.code == "invalid_argument":
+                    raise fb_exc from direct_err
+                raise direct_err from fb_exc
+            if fb is None:
+                raise direct_err
+            fb_md, fb_hit, fb_ts, fb_warn = fb
+            detail = SignalDetail(
+                id=f"url:{hashlib.sha1(target.encode('utf-8')).hexdigest()[:12]}",
+                source="generic",
+                title=target,
+                url=target,
+                content_type="article",
+                markdown=fb_md,
+                truncated=fb_md.endswith("... [truncated]"),
+                warning=fb_warn,
+            )
+            status = SourceStatus(
+                source="generic",
+                ok=True,
+                enabled=True,
+                cache_hit=fb_hit,
+                item_count=1,
+                fetched_at=fb_ts,
+                warning=fb_warn,
+            )
+            meta = _build_meta(
+                statuses={"generic": status.to_dict()},
+                source_urls=[target],
+                raw_count=1,
+                filtered_count=1,
+                deduped_count=1,
+            )
+            return (detail, meta)
+
+        assert raw_html is not None
+        html_meta = extract_html_metadata(raw_html)
+        title = html_meta.get("title") or _extract_html_title(raw_html, fallback=target)
+        author = html_meta.get("author") or ""
+        published_at = html_meta.get("published_at") or None
         markdown, media_urls, truncated = html_to_markdown(
             raw_html,
             base_url=target,
             max_chars=max_chars,
         )
+        warning: str | None = None
+        if len(markdown.strip()) < 180 and reader_mode == "jina":
+            try:
+                fb = await fetch_reader_fallback(
+                    self.fetcher,
+                    target,
+                    mode=reader_mode,
+                    ttl_sec=3600,
+                    force_refresh=force_refresh,
+                    max_chars=max_chars,
+                )
+            except RadarError as fb_exc:
+                warning = f"Reader fallback skipped: {fb_exc.message}"
+            else:
+                if fb is not None:
+                    fb_md, fb_hit, fb_ts, fb_warn = fb
+                    if len(fb_md.strip()) > len(markdown.strip()):
+                        markdown = fb_md
+                        truncated = fb_md.endswith("... [truncated]")
+                        cache_hit = fb_hit
+                        fetched_at = fb_ts
+                        warning = fb_warn
         detail = SignalDetail(
             id=f"url:{hashlib.sha1(target.encode('utf-8')).hexdigest()[:12]}",
             source="generic",
             title=title,
             url=target,
+            author=author,
+            published_at=published_at,
             content_type="article",
             markdown=markdown,
             truncated=truncated,
             media_urls=media_urls,
+            warning=warning,
         )
         status = SourceStatus(
             source="generic",
@@ -827,6 +1078,7 @@ class IntelRadarEngine:
             cache_hit=cache_hit,
             item_count=1,
             fetched_at=fetched_at,
+            warning=warning,
         )
         meta = _build_meta(
             statuses={"generic": status.to_dict()},
